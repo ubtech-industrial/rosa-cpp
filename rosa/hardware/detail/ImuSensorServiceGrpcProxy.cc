@@ -1,0 +1,1264 @@
+// ts2x-generated: DO NOT EDIT.
+#include "rosa/hardware/detail/ImuSensorServiceGrpcProxy.h"
+
+#include <async++.h>
+#include <rosa/ErrorHandling.h>
+#include <rosa/EventEmitter.h>
+#include <rosa/EventStream.h>
+#include <rosa/StateCell.h>
+#include <rosa/StateView.h>
+#include <rosa/Subscription.h>
+#include <rosa/detail/RemoteDispatch.h>
+#include <rosa/detail/RemoteEventSource.h>
+#include <rosa/detail/RemoteStateSource.h>
+
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <tl/expected.hpp>
+#include <utility>
+
+#include "rosa/hardware/detail/HardwareCodec.h"
+#include "rosa/hardware/grpc/hardware.grpc.pb.h"
+#include "rosa/hardware/grpc/hardware.pb.h"
+
+namespace rosa::hardware::detail {
+
+namespace {
+
+// One unary call.
+//
+// The Domain value is fulfilled from the call's own completion event, so
+// the event is owned here rather than by the caller's stack.
+class ImuSensorServiceListSensorsCall final : public CompletionHandler {
+   public:
+    ImuSensorServiceListSensorsCall(const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+                                    const ::std::shared_ptr<RemoteRuntime>& runtime,
+                                    ::rosa::hardware::grpc::ImuSensorServiceListSensorsRequest request,
+                                    ::std::shared_ptr<ClientResources> calls)
+        : stub_(stub), runtime_(runtime), calls_(::std::move(calls)), request_(::std::move(request)) {
+    }
+
+    ::async::task<
+        ::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+    start() {
+        auto task = event_.get_task();
+        ClientResources::Admission admission;
+        try {
+            admission = calls_->add(shared_from_this());
+        } catch (...) {
+            runtime_->release_handler(this);
+            event_.set_exception(::std::current_exception());
+            return task;
+        }
+        if (admission != ClientResources::Admission::kAccepted || runtime_->stopping()) {
+            calls_->remove(this);
+            runtime_->release_handler(this);
+            const bool exhausted = admission == ClientResources::Admission::kExhausted;
+            event_.set(
+                ::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>(
+                    ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(TransportFailure(
+                        exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kCancelled,
+                        exhausted ? 8 : 1, exhausted ? "client unary capacity exceeded" : "client closed")))));
+            return task;
+        }
+        runtime_->configure_unary(context_);
+        reader_ = stub_->AsyncListSensors(&context_, request_, runtime_->client_queue());
+        reader_->Finish(&response_, &status_, this);
+        return task;
+    }
+
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        (void)ok;
+        calls_->remove(this);
+        runtime_->release_handler(this);
+        try {
+            if (status_.ok()) {
+                auto decoded = decodeImuSensorServiceListSensorsResponse(response_);
+                if (decoded) {
+                    event_.set(::std::move(*decoded));
+                } else {
+                    event_.set(::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>,
+                                              ::rosa::Failure<::rosa::TransportError>>(
+                        ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(decoded.error()))));
+                }
+            } else {
+                event_.set(::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>,
+                                          ::rosa::Failure<::rosa::TransportError>>(
+                    ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(
+                        map_transport_status(status_.error_code(), status_.error_message())))));
+            }
+        } catch (...) {
+            event_.set_exception(::std::current_exception());
+        }
+    }
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    // The event that completes the task `start` handed out.
+    ::async::event_task<
+        ::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+        event_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceListSensorsRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceListSensorsResponse response_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<::grpc::ClientAsyncResponseReader<::rosa::hardware::grpc::ImuSensorServiceListSensorsResponse>>
+        reader_;
+};
+
+// One unary call.
+//
+// The Domain value is fulfilled from the call's own completion event, so
+// the event is owned here rather than by the caller's stack.
+class ImuSensorServiceListSensorIdsCall final : public CompletionHandler {
+   public:
+    ImuSensorServiceListSensorIdsCall(const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+                                      const ::std::shared_ptr<RemoteRuntime>& runtime,
+                                      ::rosa::hardware::grpc::ImuSensorServiceListSensorIdsRequest request,
+                                      ::std::shared_ptr<ClientResources> calls)
+        : stub_(stub), runtime_(runtime), calls_(::std::move(calls)), request_(::std::move(request)) {
+    }
+
+    ::async::task<::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>> start() {
+        auto task = event_.get_task();
+        ClientResources::Admission admission;
+        try {
+            admission = calls_->add(shared_from_this());
+        } catch (...) {
+            runtime_->release_handler(this);
+            event_.set_exception(::std::current_exception());
+            return task;
+        }
+        if (admission != ClientResources::Admission::kAccepted || runtime_->stopping()) {
+            calls_->remove(this);
+            runtime_->release_handler(this);
+            const bool exhausted = admission == ClientResources::Admission::kExhausted;
+            event_.set(::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>(
+                ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(TransportFailure(
+                    exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kCancelled,
+                    exhausted ? 8 : 1, exhausted ? "client unary capacity exceeded" : "client closed")))));
+            return task;
+        }
+        runtime_->configure_unary(context_);
+        reader_ = stub_->AsyncListSensorIds(&context_, request_, runtime_->client_queue());
+        reader_->Finish(&response_, &status_, this);
+        return task;
+    }
+
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        (void)ok;
+        calls_->remove(this);
+        runtime_->release_handler(this);
+        try {
+            if (status_.ok()) {
+                auto decoded = decodeImuSensorServiceListSensorIdsResponse(response_);
+                if (decoded) {
+                    event_.set(::std::move(*decoded));
+                } else {
+                    event_.set(::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>(
+                        ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(decoded.error()))));
+                }
+            } else {
+                event_.set(::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>(
+                    ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(
+                        map_transport_status(status_.error_code(), status_.error_message())))));
+            }
+        } catch (...) {
+            event_.set_exception(::std::current_exception());
+        }
+    }
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    // The event that completes the task `start` handed out.
+    ::async::event_task<::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>> event_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceListSensorIdsRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceListSensorIdsResponse response_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<::grpc::ClientAsyncResponseReader<::rosa::hardware::grpc::ImuSensorServiceListSensorIdsResponse>>
+        reader_;
+};
+
+// One unary call.
+//
+// The Domain value is fulfilled from the call's own completion event, so
+// the event is owned here rather than by the caller's stack.
+class ImuSensorServiceGetDeviceInfoCall final : public CompletionHandler {
+   public:
+    ImuSensorServiceGetDeviceInfoCall(const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+                                      const ::std::shared_ptr<RemoteRuntime>& runtime,
+                                      ::rosa::hardware::grpc::ImuSensorServiceGetDeviceInfoRequest request,
+                                      ::std::shared_ptr<ClientResources> calls)
+        : stub_(stub), runtime_(runtime), calls_(::std::move(calls)), request_(::std::move(request)) {
+    }
+
+    ::async::task<
+        ::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+    start() {
+        auto task = event_.get_task();
+        ClientResources::Admission admission;
+        try {
+            admission = calls_->add(shared_from_this());
+        } catch (...) {
+            runtime_->release_handler(this);
+            event_.set_exception(::std::current_exception());
+            return task;
+        }
+        if (admission != ClientResources::Admission::kAccepted || runtime_->stopping()) {
+            calls_->remove(this);
+            runtime_->release_handler(this);
+            const bool exhausted = admission == ClientResources::Admission::kExhausted;
+            event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>,
+                                      ::rosa::Failure<::rosa::TransportError>>(
+                ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(TransportFailure(
+                    exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kCancelled,
+                    exhausted ? 8 : 1, exhausted ? "client unary capacity exceeded" : "client closed")))));
+            return task;
+        }
+        runtime_->configure_unary(context_);
+        reader_ = stub_->AsyncGetDeviceInfo(&context_, request_, runtime_->client_queue());
+        reader_->Finish(&response_, &status_, this);
+        return task;
+    }
+
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        (void)ok;
+        calls_->remove(this);
+        runtime_->release_handler(this);
+        try {
+            if (status_.ok()) {
+                auto decoded = decodeImuSensorServiceGetDeviceInfoResponse(response_);
+                if (decoded) {
+                    event_.set(::std::move(*decoded));
+                } else {
+                    event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>,
+                                              ::rosa::Failure<::rosa::TransportError>>(
+                        ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(decoded.error()))));
+                }
+            } else {
+                event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>,
+                                          ::rosa::Failure<::rosa::TransportError>>(
+                    ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(
+                        map_transport_status(status_.error_code(), status_.error_message())))));
+            }
+        } catch (...) {
+            event_.set_exception(::std::current_exception());
+        }
+    }
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    // The event that completes the task `start` handed out.
+    ::async::event_task<
+        ::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+        event_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceGetDeviceInfoRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceGetDeviceInfoResponse response_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<::grpc::ClientAsyncResponseReader<::rosa::hardware::grpc::ImuSensorServiceGetDeviceInfoResponse>>
+        reader_;
+};
+
+// One unary call.
+//
+// The Domain value is fulfilled from the call's own completion event, so
+// the event is owned here rather than by the caller's stack.
+class ImuSensorServiceGetLatestMeasurementCall final : public CompletionHandler {
+   public:
+    ImuSensorServiceGetLatestMeasurementCall(
+        const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+        const ::std::shared_ptr<RemoteRuntime>& runtime,
+        ::rosa::hardware::grpc::ImuSensorServiceGetLatestMeasurementRequest request,
+        ::std::shared_ptr<ClientResources> calls)
+        : stub_(stub), runtime_(runtime), calls_(::std::move(calls)), request_(::std::move(request)) {
+    }
+
+    ::async::task<
+        ::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>, ::rosa::Failure<::rosa::TransportError>>>
+    start() {
+        auto task = event_.get_task();
+        ClientResources::Admission admission;
+        try {
+            admission = calls_->add(shared_from_this());
+        } catch (...) {
+            runtime_->release_handler(this);
+            event_.set_exception(::std::current_exception());
+            return task;
+        }
+        if (admission != ClientResources::Admission::kAccepted || runtime_->stopping()) {
+            calls_->remove(this);
+            runtime_->release_handler(this);
+            const bool exhausted = admission == ClientResources::Admission::kExhausted;
+            event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>,
+                                      ::rosa::Failure<::rosa::TransportError>>(
+                ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(TransportFailure(
+                    exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kCancelled,
+                    exhausted ? 8 : 1, exhausted ? "client unary capacity exceeded" : "client closed")))));
+            return task;
+        }
+        runtime_->configure_unary(context_);
+        reader_ = stub_->AsyncGetLatestMeasurement(&context_, request_, runtime_->client_queue());
+        reader_->Finish(&response_, &status_, this);
+        return task;
+    }
+
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        (void)ok;
+        calls_->remove(this);
+        runtime_->release_handler(this);
+        try {
+            if (status_.ok()) {
+                auto decoded = decodeImuSensorServiceGetLatestMeasurementResponse(response_);
+                if (decoded) {
+                    event_.set(::std::move(*decoded));
+                } else {
+                    event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>,
+                                              ::rosa::Failure<::rosa::TransportError>>(
+                        ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(decoded.error()))));
+                }
+            } else {
+                event_.set(::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>,
+                                          ::rosa::Failure<::rosa::TransportError>>(
+                    ::tl::unexpected(as_failure<::rosa::Failure<::rosa::TransportError>>(
+                        map_transport_status(status_.error_code(), status_.error_message())))));
+            }
+        } catch (...) {
+            event_.set_exception(::std::current_exception());
+        }
+    }
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    // The event that completes the task `start` handed out.
+    ::async::event_task<
+        ::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>, ::rosa::Failure<::rosa::TransportError>>>
+        event_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceGetLatestMeasurementRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceGetLatestMeasurementResponse response_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<
+        ::grpc::ClientAsyncResponseReader<::rosa::hardware::grpc::ImuSensorServiceGetLatestMeasurementResponse>>
+        reader_;
+};
+
+// One unary call.
+//
+// The Domain value is fulfilled from the call's own completion event, so
+// the event is owned here rather than by the caller's stack.
+class ImuSensorServiceCalibrateZeroBiasCall final : public CompletionHandler {
+   public:
+    ImuSensorServiceCalibrateZeroBiasCall(const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+                                          const ::std::shared_ptr<RemoteRuntime>& runtime,
+                                          ::rosa::hardware::grpc::ImuSensorServiceCalibrateZeroBiasRequest request,
+                                          ::std::shared_ptr<ClientResources> calls)
+        : stub_(stub), runtime_(runtime), calls_(::std::move(calls)), request_(::std::move(request)) {
+    }
+
+    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>>
+    start() {
+        auto task = event_.get_task();
+        ClientResources::Admission admission;
+        try {
+            admission = calls_->add(shared_from_this());
+        } catch (...) {
+            runtime_->release_handler(this);
+            event_.set_exception(::std::current_exception());
+            return task;
+        }
+        if (admission != ClientResources::Admission::kAccepted || runtime_->stopping()) {
+            calls_->remove(this);
+            runtime_->release_handler(this);
+            const bool exhausted = admission == ClientResources::Admission::kExhausted;
+            event_.set(
+                ::tl::expected<void, ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                    ::tl::unexpected(
+                        as_failure<::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                            TransportFailure(exhausted ? ::rosa::TransportError::kResourceExhausted
+                                                       : ::rosa::TransportError::kCancelled,
+                                             exhausted ? 8 : 1,
+                                             exhausted ? "client unary capacity exceeded" : "client closed")))));
+            return task;
+        }
+        runtime_->configure_unary(context_);
+        reader_ = stub_->AsyncCalibrateZeroBias(&context_, request_, runtime_->client_queue());
+        reader_->Finish(&response_, &status_, this);
+        return task;
+    }
+
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        (void)ok;
+        calls_->remove(this);
+        runtime_->release_handler(this);
+        try {
+            if (status_.ok()) {
+                auto decoded = decodeImuSensorServiceCalibrateZeroBiasResponse(response_);
+                if (decoded) {
+                    event_.set(::std::move(*decoded));
+                } else {
+                    event_.set(::tl::expected<
+                               void, ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                        ::tl::unexpected(
+                            as_failure<::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                                decoded.error()))));
+                }
+            } else {
+                event_.set(
+                    ::tl::expected<void,
+                                   ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                        ::tl::unexpected(
+                            as_failure<::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>(
+                                map_transport_status(status_.error_code(), status_.error_message())))));
+            }
+        } catch (...) {
+            event_.set_exception(::std::current_exception());
+        }
+    }
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    // The event that completes the task `start` handed out.
+    ::async::event_task<
+        ::tl::expected<void, ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>>
+        event_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceCalibrateZeroBiasRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceCalibrateZeroBiasResponse response_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<
+        ::grpc::ClientAsyncResponseReader<::rosa::hardware::grpc::ImuSensorServiceCalibrateZeroBiasResponse>>
+        reader_;
+};
+
+class ImuSensorServiceSubscribeMeasurementsStreamConnection;
+class ImuSensorServiceObserveStatusStreamConnection;
+
+// One capability of one proxy.
+//
+// The Domain handle is created once and outlives every connection made
+// through it, so a subscriber that arrives after the previous stream
+// ended is served by a new one.  The connection itself is opened by the
+// first subscriber and cancelled by the last, which is what makes an
+// unwatched capability cost nothing.
+class ImuSensorServiceSubscribeMeasurementsStream final
+    : public ::std::enable_shared_from_this<ImuSensorServiceSubscribeMeasurementsStream>,
+      public ClientResource {
+   public:
+    using decltype_issue = ::rosa::Issue<::rosa::TransportError>;
+    ImuSensorServiceSubscribeMeasurementsStream(
+        const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+        const ::std::shared_ptr<RemoteRuntime>& runtime, const ::std::shared_ptr<ClientResources>& calls,
+        ::std::string sensorId)
+        : stub_(stub),
+          runtime_(runtime),
+          calls_(calls),
+          request_(encodeImuSensorServiceSubscribeMeasurementsRequest(
+              ImuSensorServiceSubscribeMeasurementsRequestArguments{sensorId})) {
+    }
+
+    // A handle that goes away takes its stream with it: a connection left
+    // open would outlive the Domain handle it was feeding, and the
+    // operation that reads it would still be holding a subscriber that is
+    // gone.
+    ~ImuSensorServiceSubscribeMeasurementsStream() {
+        stop();
+    }
+
+    // Installs the observer that opens and closes the connection.  It is a
+    // separate step because it needs a shared pointer to this state, which
+    // a constructor does not have.
+    void attach() {
+        sink_.onSessionSubscribers([weak = ::std::weak_ptr<ImuSensorServiceSubscribeMeasurementsStream>(
+                                        shared_from_this())](size_t count, uint64_t token) {
+            if (auto self = weak.lock())
+                self->onSubscribers(count, token);
+        });
+        calls_->add_resource(shared_from_this());
+    }
+
+    // The handle keeps this state alive: a capability a method
+    // returned has no other owner once the call that built it returned,
+    // and a handle whose state died under it would be a handle that
+    // silently stopped delivering.
+    ::rosa::EventStream<::rosa::hardware::ImuMeasurement, ::rosa::Issue<::rosa::TransportError>> handle() {
+        return sink_.stream(shared_from_this());
+    }
+
+    // Ends the logical stream.  A subscriber that arrives afterwards is
+    // served by a new connection, which is what makes a cancelled capability
+    // recoverable.
+    void close(uint64_t token) {
+        if (isClosing())
+            sink_.close();
+        else
+            sink_.finishSession(token);
+    }
+
+    bool isClosing() {
+        return closed_.load() || calls_->closed() || runtime_->stopping();
+    }
+    void close() noexcept override;
+    void transportFailure(const TransportFailure& failure, uint64_t token) {
+        if (!isClosing())
+            sink_.issue(as_failure<::rosa::Issue<::rosa::TransportError>>(failure), token);
+    }
+    // Reports a gap between frames, which is what a failure that followed
+    // a delivered value leaves behind.
+    void gap(uint64_t token) {
+        sink_.discontinuity(token);
+    }
+
+    void emit(::rosa::hardware::ImuMeasurement value, uint64_t token) {
+        sink_.emit(::std::move(value), token);
+    }
+
+    void issue(const ::rosa::Issue<::rosa::TransportError>& issue, uint64_t token) {
+        sink_.issue(issue, token);
+    }
+
+    // Whether `connection` is still the one this handle is fed from.  A
+    // frame that arrives for a replaced connection is dropped rather than
+    // delivered to the subscribers of its successor.
+    bool isCurrent(const ImuSensorServiceSubscribeMeasurementsStreamConnection* connection) {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        return connection_.get() == connection;
+    }
+
+    // Drops the connection a completed or cancelled stream leaves behind.
+    void finish(const ImuSensorServiceSubscribeMeasurementsStreamConnection* connection) {
+        ::std::shared_ptr<void> retired;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            if (connection_.get() == connection)
+                retired = ::std::move(connection_);
+        }
+        if (isClosing())
+            sink_.close();
+    }
+
+    // Opens the connection on the first subscriber and cancels it on the
+    // last.  The source reports the count outside its own lock, so a
+    // connection opened here can publish without deadlocking against it.
+    void onSubscribers(size_t count, uint64_t token) {
+        if (isClosing()) {
+            close();
+            return;
+        }
+        if (count == 0)
+            stop(token);
+        else
+            start(token);
+    }
+
+    // Declared here and defined after the connection: starting one requires
+    // the complete type, and a connection cannot be complete before the
+    // state it names.
+    void start(uint64_t token);
+    void stop(uint64_t token = 0);
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::std::atomic<bool> closed_{false};
+    ::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsRequest request_;
+    ::rosa::detail::RemoteEventSource<::rosa::hardware::ImuMeasurement, ::rosa::Issue<::rosa::TransportError>> sink_;
+    ::std::mutex mutex_;
+    ::std::shared_ptr<ImuSensorServiceSubscribeMeasurementsStreamConnection> connection_;
+};
+
+// One connection of one capability.
+//
+// It is registered with the runtime for as long as it is in flight, so a
+// completion always finds it, and it only writes to the Domain handle
+// while it is still the connection that handle is fed from.
+class ImuSensorServiceSubscribeMeasurementsStreamConnection final
+    : public CompletionHandler,
+      public ::rosa::detail::RemoteDispatch<::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsNotification> {
+   public:
+    ImuSensorServiceSubscribeMeasurementsStreamConnection(
+        const ::std::shared_ptr<ImuSensorServiceSubscribeMeasurementsStream>& owner,
+        const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+        const ::std::shared_ptr<RemoteRuntime>& runtime,
+        ::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsRequest request, uint64_t token)
+        : ::rosa::detail::RemoteDispatch<::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsNotification>(
+              true),
+          owner_(owner),
+          stub_(stub),
+          runtime_(runtime),
+          token_(token),
+          request_(::std::move(request)) {
+    }
+
+    uint64_t token() const noexcept {
+        return token_;
+    }
+    void start() {
+        // Publish the reader before a completion can reach this handler.
+        reader_ = stub_->PrepareAsyncSubscribeMeasurements(&context_, request_, runtime_->client_queue());
+        reader_->StartCall(this);
+    }
+
+    // Aborts the call.  The read that is outstanding completes with a failure
+    // and the operation finishes through the ordinary path, so a cancelled
+    // stream still releases everything it holds.
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        switch (phase_) {
+        case Phase::kStarting:
+            if (!ok) {
+                phase_ = Phase::kConcluding;
+                reader_->Finish(&status_, this);
+                return;
+            }
+            phase_ = Phase::kReading;
+            reader_->Read(&notification_, this);
+            return;
+        case Phase::kReading:
+            if (!ok) {
+                phase_ = Phase::kConcluding;
+                reader_->Finish(&status_, this);
+                return;
+            }
+            this->offer(::std::move(notification_));
+            reader_->Read(&notification_, this);
+            return;
+        case Phase::kConcluding:
+            this->finish();
+            return;
+        }
+    }
+
+   private:
+    enum class Phase {
+        kStarting,
+        kReading,
+        kConcluding
+    };
+
+    // Decodes one notification on the host callback executor.
+    void deliver(::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsNotification notification) override {
+        // A frame this side cannot represent is a lost frame, not the end of
+        // the stream: the frames after it are still readable, so only the loss
+        // is reported.
+        auto owner = owner_.lock();
+        if (!owner || !owner->isCurrent(this) || owner->isClosing())
+            return;
+        if (is_ImuSensorServiceSubscribeMeasurementsNotification_gap(notification)) {
+            owner->gap(token_);
+            return;
+        }
+        auto decoded = decodeImuSensorServiceSubscribeMeasurementsNotification(notification);
+        if (!decoded) {
+            owner->gap(token_);
+            return;
+        }
+        if (decoded->has_value()) {
+            delivered_ = true;
+            owner->emit(::std::move(**decoded), token_);
+            return;
+        }
+        owner->issue(decoded->error(), token_);
+    }
+
+    // Ends the logical stream.  A failure the transport reported is an issue
+    // like any other, so the Domain reads why the stream ended rather than
+    // only that it did.
+    void schedule() noexcept override {
+        auto self =
+            ::std::static_pointer_cast<ImuSensorServiceSubscribeMeasurementsStreamConnection>(shared_from_this());
+        runtime_->post_callbacks(::std::shared_ptr<::rosa::detail::CallbackTask>(self, self.get()));
+    }
+    void cancelTransport() noexcept override {
+        context_.TryCancel();
+    }
+    void deliverGap() override {
+        if (auto owner = owner_.lock())
+            if (!owner->isClosing())
+                owner->gap(token_);
+    }
+    void completeDispatch() noexcept override {
+        runtime_->end_client_stream();
+        runtime_->release_handler(this);
+        auto owner = owner_.lock();
+        if (owner && owner->isCurrent(this)) {
+            ::rosa::detail::invokeCallback([&] {
+                const auto failure = this->failure();
+                if (!owner->isClosing() && failure != Failure::kNone) {
+                    const bool exhausted = failure == Failure::kResourceExhausted;
+                    owner->transportFailure(
+                        TransportFailure(
+                            exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kInternal,
+                            exhausted ? 8 : 13,
+                            exhausted ? "remote delivery capacity exceeded" : "remote delivery failed"),
+                        token_);
+                    if (delivered_)
+                        owner->gap(token_);
+                } else if (!owner->isClosing() && !status_.ok()) {
+                    owner->transportFailure(map_transport_status(status_.error_code(), status_.error_message()),
+                                            token_);
+                    if (delivered_)
+                        owner->gap(token_);
+                }
+            });
+            owner->close(token_);
+            owner->finish(this);
+        }
+    }
+
+    ::std::weak_ptr<ImuSensorServiceSubscribeMeasurementsStream> owner_;
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    Phase phase_ = Phase::kStarting;
+    bool delivered_ = false;
+    const uint64_t token_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsNotification notification_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<
+        ::grpc::ClientAsyncReader<::rosa::hardware::grpc::ImuSensorServiceSubscribeMeasurementsNotification>>
+        reader_;
+};
+
+inline void ImuSensorServiceSubscribeMeasurementsStream::start(uint64_t token) {
+    if (isClosing()) {
+        close();
+        return;
+    }
+    ::std::shared_ptr<ImuSensorServiceSubscribeMeasurementsStreamConnection> connection, retired;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        if (sink_.session() != token)
+            return;
+        if (connection_ && connection_->token() == token)
+            return;
+        retired = ::std::move(connection_);
+        connection = ::std::make_shared<ImuSensorServiceSubscribeMeasurementsStreamConnection>(
+            shared_from_this(), stub_, runtime_, request_, token);
+        connection_ = connection;
+    }
+    if (retired)
+        retired->cancel();
+    if (isClosing()) {
+        sink_.close();
+        finish(connection.get());
+        return;
+    }
+    if (!runtime_->begin_client_stream()) {
+        transportFailure(TransportFailure(runtime_->stopping() ? ::rosa::TransportError::kCancelled
+                                                               : ::rosa::TransportError::kResourceExhausted,
+                                          runtime_->stopping() ? 1 : 8, "client stream admission rejected"),
+                         token);
+        close(token);
+        finish(connection.get());
+        return;
+    }
+    runtime_->retain_handler(connection);
+    connection->start();
+}
+
+inline void ImuSensorServiceSubscribeMeasurementsStream::stop(uint64_t token) {
+    ::std::shared_ptr<ImuSensorServiceSubscribeMeasurementsStreamConnection> retired;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        if (!connection_ || (token && connection_->token() != token))
+            return;
+        retired = ::std::move(connection_);
+    }
+    retired->cancel();
+}
+
+inline void ImuSensorServiceSubscribeMeasurementsStream::close() noexcept {
+    closed_.store(true);
+    ::std::shared_ptr<ImuSensorServiceSubscribeMeasurementsStreamConnection> active;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        active = connection_;
+    }
+    // Existing observations complete on the callback executor after cancellation.
+    if (active)
+        active->cancel();
+    else
+        sink_.close();
+}
+
+// One capability of one proxy.
+//
+// The Domain handle is created once and outlives every connection made
+// through it, so a subscriber that arrives after the previous stream
+// ended is served by a new one.  The connection itself is opened by the
+// first subscriber and cancelled by the last, which is what makes an
+// unwatched capability cost nothing.
+class ImuSensorServiceObserveStatusStream final
+    : public ::std::enable_shared_from_this<ImuSensorServiceObserveStatusStream>,
+      public ClientResource {
+   public:
+    using decltype_issue = ::rosa::Issue<::rosa::TransportError>;
+    ImuSensorServiceObserveStatusStream(const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+                                        const ::std::shared_ptr<RemoteRuntime>& runtime,
+                                        const ::std::shared_ptr<ClientResources>& calls, ::std::string sensorId)
+        : stub_(stub),
+          runtime_(runtime),
+          calls_(calls),
+          request_(
+              encodeImuSensorServiceObserveStatusRequest(ImuSensorServiceObserveStatusRequestArguments{sensorId})) {
+    }
+
+    // A handle that goes away takes its stream with it: a connection left
+    // open would outlive the Domain handle it was feeding, and the
+    // operation that reads it would still be holding a subscriber that is
+    // gone.
+    ~ImuSensorServiceObserveStatusStream() {
+        stop();
+    }
+
+    // Installs the observer that opens and closes the connection.  It is a
+    // separate step because it needs a shared pointer to this state, which
+    // a constructor does not have.
+    void attach() {
+        sink_.onSessionSubscribers([weak = ::std::weak_ptr<ImuSensorServiceObserveStatusStream>(shared_from_this())](
+                                       size_t count, uint64_t token) {
+            if (auto self = weak.lock())
+                self->onSubscribers(count, token);
+        });
+        calls_->add_resource(shared_from_this());
+    }
+
+    // The handle keeps this state alive: a capability a method
+    // returned has no other owner once the call that built it returned,
+    // and a handle whose state died under it would be a handle that
+    // silently stopped delivering.
+    ::rosa::StateView<::rosa::hardware::ImuSensorStatus, ::rosa::Issue<::rosa::TransportError>> handle() {
+        return sink_.view(shared_from_this());
+    }
+
+    // Ends the logical stream.  A subscriber that arrives afterwards is
+    // served by a new connection, which is what makes a cancelled capability
+    // recoverable.
+    void close(uint64_t token) {
+        if (isClosing())
+            sink_.close();
+        else
+            sink_.finishSession(token);
+    }
+
+    bool isClosing() {
+        return closed_.load() || calls_->closed() || runtime_->stopping();
+    }
+    void close() noexcept override;
+    void transportFailure(const TransportFailure& failure, uint64_t token) {
+        if (!isClosing())
+            sink_.issue(as_failure<::rosa::Issue<::rosa::TransportError>>(failure), token);
+    }
+    // Reports that the view can no longer vouch for what it last
+    // observed.  A view has no gap to report, so an observation the
+    // transport lost is an issue: the snapshot that follows carries the
+    // last value the view did confirm, or nothing when it confirmed none.
+    void issue(const ::rosa::Issue<::rosa::TransportError>& issue, uint64_t token) {
+        sink_.issue(issue, token);
+    }
+
+    void publish(
+        ::rosa::StateSnapshot<::rosa::hardware::ImuSensorStatus, ::rosa::Issue<::rosa::TransportError>> snapshot,
+        uint64_t token) {
+        sink_.publish(::std::move(snapshot), token);
+    }
+
+    // Whether `connection` is still the one this handle is fed from.  A
+    // frame that arrives for a replaced connection is dropped rather than
+    // delivered to the subscribers of its successor.
+    bool isCurrent(const ImuSensorServiceObserveStatusStreamConnection* connection) {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        return connection_.get() == connection;
+    }
+
+    // Drops the connection a completed or cancelled stream leaves behind.
+    void finish(const ImuSensorServiceObserveStatusStreamConnection* connection) {
+        ::std::shared_ptr<void> retired;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            if (connection_.get() == connection)
+                retired = ::std::move(connection_);
+        }
+        if (isClosing())
+            sink_.close();
+    }
+
+    // Opens the connection on the first subscriber and cancels it on the
+    // last.  The source reports the count outside its own lock, so a
+    // connection opened here can publish without deadlocking against it.
+    void onSubscribers(size_t count, uint64_t token) {
+        if (isClosing()) {
+            close();
+            return;
+        }
+        if (count == 0)
+            stop(token);
+        else
+            start(token);
+    }
+
+    // Declared here and defined after the connection: starting one requires
+    // the complete type, and a connection cannot be complete before the
+    // state it names.
+    void start(uint64_t token);
+    void stop(uint64_t token = 0);
+
+   private:
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    ::std::shared_ptr<ClientResources> calls_;
+    ::std::atomic<bool> closed_{false};
+    ::rosa::hardware::grpc::ImuSensorServiceObserveStatusRequest request_;
+    ::rosa::detail::RemoteStateSource<::rosa::hardware::ImuSensorStatus, ::rosa::Issue<::rosa::TransportError>> sink_;
+    ::std::mutex mutex_;
+    ::std::shared_ptr<ImuSensorServiceObserveStatusStreamConnection> connection_;
+};
+
+// One connection of one capability.
+//
+// It is registered with the runtime for as long as it is in flight, so a
+// completion always finds it, and it only writes to the Domain handle
+// while it is still the connection that handle is fed from.
+class ImuSensorServiceObserveStatusStreamConnection final
+    : public CompletionHandler,
+      public ::rosa::detail::RemoteDispatch<::rosa::hardware::grpc::ImuSensorServiceObserveStatusNotification> {
+   public:
+    ImuSensorServiceObserveStatusStreamConnection(
+        const ::std::shared_ptr<ImuSensorServiceObserveStatusStream>& owner,
+        const ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub>& stub,
+        const ::std::shared_ptr<RemoteRuntime>& runtime,
+        ::rosa::hardware::grpc::ImuSensorServiceObserveStatusRequest request, uint64_t token)
+        : ::rosa::detail::RemoteDispatch<::rosa::hardware::grpc::ImuSensorServiceObserveStatusNotification>(false),
+          owner_(owner),
+          stub_(stub),
+          runtime_(runtime),
+          token_(token),
+          request_(::std::move(request)) {
+    }
+
+    uint64_t token() const noexcept {
+        return token_;
+    }
+    void start() {
+        // Publish the reader before a completion can reach this handler.
+        reader_ = stub_->PrepareAsyncObserveStatus(&context_, request_, runtime_->client_queue());
+        reader_->StartCall(this);
+    }
+
+    // Aborts the call.  The read that is outstanding completes with a failure
+    // and the operation finishes through the ordinary path, so a cancelled
+    // stream still releases everything it holds.
+    void cancel() noexcept override {
+        context_.TryCancel();
+    }
+
+    void complete(bool ok) override {
+        switch (phase_) {
+        case Phase::kStarting:
+            if (!ok) {
+                phase_ = Phase::kConcluding;
+                reader_->Finish(&status_, this);
+                return;
+            }
+            phase_ = Phase::kReading;
+            reader_->Read(&notification_, this);
+            return;
+        case Phase::kReading:
+            if (!ok) {
+                phase_ = Phase::kConcluding;
+                reader_->Finish(&status_, this);
+                return;
+            }
+            this->offer(::std::move(notification_));
+            reader_->Read(&notification_, this);
+            return;
+        case Phase::kConcluding:
+            this->finish();
+            return;
+        }
+    }
+
+   private:
+    enum class Phase {
+        kStarting,
+        kReading,
+        kConcluding
+    };
+
+    // Decodes one notification on the host callback executor.
+    void deliver(::rosa::hardware::grpc::ImuSensorServiceObserveStatusNotification notification) override {
+        // A frame this side cannot represent is a lost frame, not the end of
+        // the stream: the frames after it are still readable, so only the loss
+        // is reported.
+        auto owner = owner_.lock();
+        if (!owner || !owner->isCurrent(this) || owner->isClosing())
+            return;
+        auto decoded = decodeImuSensorServiceObserveStatusNotification(notification);
+        if (!decoded) {
+            owner->transportFailure(TransportFailure(::rosa::TransportError::kInternal, 0, "undecodable frame"),
+                                    token_);
+            return;
+        }
+        delivered_ = true;
+        owner->publish(::std::move(*decoded), token_);
+    }
+
+    // Ends the logical stream.  A failure the transport reported is an issue
+    // like any other, so the Domain reads why the stream ended rather than
+    // only that it did.
+    void schedule() noexcept override {
+        auto self = ::std::static_pointer_cast<ImuSensorServiceObserveStatusStreamConnection>(shared_from_this());
+        runtime_->post_callbacks(::std::shared_ptr<::rosa::detail::CallbackTask>(self, self.get()));
+    }
+    void cancelTransport() noexcept override {
+        context_.TryCancel();
+    }
+    void deliverGap() override {
+    }
+    void completeDispatch() noexcept override {
+        runtime_->end_client_stream();
+        runtime_->release_handler(this);
+        auto owner = owner_.lock();
+        if (owner && owner->isCurrent(this)) {
+            ::rosa::detail::invokeCallback([&] {
+                const auto failure = this->failure();
+                if (!owner->isClosing() && failure != Failure::kNone) {
+                    const bool exhausted = failure == Failure::kResourceExhausted;
+                    owner->transportFailure(
+                        TransportFailure(
+                            exhausted ? ::rosa::TransportError::kResourceExhausted : ::rosa::TransportError::kInternal,
+                            exhausted ? 8 : 13,
+                            exhausted ? "remote delivery capacity exceeded" : "remote delivery failed"),
+                        token_);
+                } else if (!owner->isClosing() && !status_.ok()) {
+                    owner->transportFailure(map_transport_status(status_.error_code(), status_.error_message()),
+                                            token_);
+                }
+            });
+            owner->close(token_);
+            owner->finish(this);
+        }
+    }
+
+    ::std::weak_ptr<ImuSensorServiceObserveStatusStream> owner_;
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    Phase phase_ = Phase::kStarting;
+    bool delivered_ = false;
+    const uint64_t token_;
+    ::grpc::ClientContext context_;
+    ::rosa::hardware::grpc::ImuSensorServiceObserveStatusRequest request_;
+    ::rosa::hardware::grpc::ImuSensorServiceObserveStatusNotification notification_;
+    ::grpc::Status status_;
+    ::std::unique_ptr<::grpc::ClientAsyncReader<::rosa::hardware::grpc::ImuSensorServiceObserveStatusNotification>>
+        reader_;
+};
+
+inline void ImuSensorServiceObserveStatusStream::start(uint64_t token) {
+    if (isClosing()) {
+        close();
+        return;
+    }
+    ::std::shared_ptr<ImuSensorServiceObserveStatusStreamConnection> connection, retired;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        if (sink_.session() != token)
+            return;
+        if (connection_ && connection_->token() == token)
+            return;
+        retired = ::std::move(connection_);
+        connection = ::std::make_shared<ImuSensorServiceObserveStatusStreamConnection>(shared_from_this(), stub_,
+                                                                                       runtime_, request_, token);
+        connection_ = connection;
+    }
+    if (retired)
+        retired->cancel();
+    if (isClosing()) {
+        sink_.close();
+        finish(connection.get());
+        return;
+    }
+    if (!runtime_->begin_client_stream()) {
+        transportFailure(TransportFailure(runtime_->stopping() ? ::rosa::TransportError::kCancelled
+                                                               : ::rosa::TransportError::kResourceExhausted,
+                                          runtime_->stopping() ? 1 : 8, "client stream admission rejected"),
+                         token);
+        close(token);
+        finish(connection.get());
+        return;
+    }
+    runtime_->retain_handler(connection);
+    connection->start();
+}
+
+inline void ImuSensorServiceObserveStatusStream::stop(uint64_t token) {
+    ::std::shared_ptr<ImuSensorServiceObserveStatusStreamConnection> retired;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        if (!connection_ || (token && connection_->token() != token))
+            return;
+        retired = ::std::move(connection_);
+    }
+    retired->cancel();
+}
+
+inline void ImuSensorServiceObserveStatusStream::close() noexcept {
+    closed_.store(true);
+    ::std::shared_ptr<ImuSensorServiceObserveStatusStreamConnection> active;
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        active = connection_;
+    }
+    // Existing observations complete on the callback executor after cancellation.
+    if (active)
+        active->cancel();
+    else
+        sink_.close();
+}
+
+} // namespace
+
+// Everything one proxy owns: the connection it was given, the stub built
+// from it, the runtime its completions arrive on, and one shared state per
+// capability.  Capability members are prefixed so that a capability cannot
+// be named into a collision with the three fixed ones.
+struct ImuSensorServiceGrpcProxy::Impl final {
+    Impl(::std::shared_ptr<::grpc::Channel> channel, ::std::shared_ptr<RemoteRuntime> runtime,
+         ::std::shared_ptr<ClientResources> calls)
+        : channel_(::std::move(channel)),
+          stub_(::rosa::hardware::grpc::ImuSensorService::NewStub(channel_)),
+          runtime_(::std::move(runtime)),
+          calls_(::std::move(calls)) {
+    }
+
+    ::std::shared_ptr<::grpc::Channel> channel_;
+    ::std::shared_ptr<::rosa::hardware::grpc::ImuSensorService::Stub> stub_;
+    ::std::shared_ptr<RemoteRuntime> runtime_;
+    ::std::shared_ptr<ClientResources> calls_;
+};
+
+ImuSensorServiceGrpcProxy::ImuSensorServiceGrpcProxy(::std::shared_ptr<::grpc::Channel> channel,
+                                                     ::std::shared_ptr<RemoteRuntime> runtime)
+    : ImuSensorServiceGrpcProxy(channel, runtime, ::std::make_shared<ClientResources>(runtime->max_client_unary())) {
+}
+
+ImuSensorServiceGrpcProxy::ImuSensorServiceGrpcProxy(::std::shared_ptr<::grpc::Channel> channel,
+                                                     ::std::shared_ptr<RemoteRuntime> runtime,
+                                                     ::std::shared_ptr<ClientResources> calls)
+    : impl_(::std::make_unique<Impl>(::std::move(channel), ::std::move(runtime), ::std::move(calls))) {
+    if (impl_->runtime_->client_queue() == nullptr) {
+        throw ::std::invalid_argument("a proxy needs a runtime with a client completion queue");
+    }
+}
+
+// The capabilities are owned by the shared states this drops, and each of
+// those cancels its own connection on the way out.
+ImuSensorServiceGrpcProxy::~ImuSensorServiceGrpcProxy() {
+    impl_->calls_->close_unary();
+}
+
+::async::task<::tl::expected<::std::vector<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+ImuSensorServiceGrpcProxy::listSensors() {
+    const ImuSensorServiceListSensorsRequestArguments arguments;
+    auto call = ::std::make_shared<ImuSensorServiceListSensorsCall>(
+        impl_->stub_, impl_->runtime_, encodeImuSensorServiceListSensorsRequest(arguments), impl_->calls_);
+    impl_->runtime_->retain_handler(call);
+    return call->start();
+}
+
+::async::task<::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>>
+ImuSensorServiceGrpcProxy::listSensorIds() {
+    const ImuSensorServiceListSensorIdsRequestArguments arguments;
+    auto call = ::std::make_shared<ImuSensorServiceListSensorIdsCall>(
+        impl_->stub_, impl_->runtime_, encodeImuSensorServiceListSensorIdsRequest(arguments), impl_->calls_);
+    impl_->runtime_->retain_handler(call);
+    return call->start();
+}
+
+::async::task<::tl::expected<::tl::optional<::rosa::hardware::ImuDeviceInfo>, ::rosa::Failure<::rosa::TransportError>>>
+ImuSensorServiceGrpcProxy::getDeviceInfo(::std::string sensorId) {
+    ImuSensorServiceGetDeviceInfoRequestArguments arguments;
+    arguments.sensorId = sensorId;
+    auto call = ::std::make_shared<ImuSensorServiceGetDeviceInfoCall>(
+        impl_->stub_, impl_->runtime_, encodeImuSensorServiceGetDeviceInfoRequest(arguments), impl_->calls_);
+    impl_->runtime_->retain_handler(call);
+    return call->start();
+}
+
+::rosa::EventStream<::rosa::hardware::ImuMeasurement, ::rosa::Issue<::rosa::TransportError>>
+ImuSensorServiceGrpcProxy::subscribeMeasurements(::std::string sensorId) {
+    auto state = ::std::make_shared<ImuSensorServiceSubscribeMeasurementsStream>(impl_->stub_, impl_->runtime_,
+                                                                                 impl_->calls_, sensorId);
+    state->attach();
+    return state->handle();
+}
+
+::async::task<::tl::expected<::tl::optional<::rosa::hardware::ImuMeasurement>, ::rosa::Failure<::rosa::TransportError>>>
+ImuSensorServiceGrpcProxy::getLatestMeasurement(::std::string sensorId) {
+    ImuSensorServiceGetLatestMeasurementRequestArguments arguments;
+    arguments.sensorId = sensorId;
+    auto call = ::std::make_shared<ImuSensorServiceGetLatestMeasurementCall>(
+        impl_->stub_, impl_->runtime_, encodeImuSensorServiceGetLatestMeasurementRequest(arguments), impl_->calls_);
+    impl_->runtime_->retain_handler(call);
+    return call->start();
+}
+
+::rosa::StateView<::rosa::hardware::ImuSensorStatus, ::rosa::Issue<::rosa::TransportError>>
+ImuSensorServiceGrpcProxy::observeStatus(::std::string sensorId) {
+    auto state =
+        ::std::make_shared<ImuSensorServiceObserveStatusStream>(impl_->stub_, impl_->runtime_, impl_->calls_, sensorId);
+    state->attach();
+    return state->handle();
+}
+
+::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ImuCalibrationError, ::rosa::TransportError>>>
+ImuSensorServiceGrpcProxy::calibrateZeroBias(::std::string sensorId,
+                                             ::std::chrono::duration<int64_t, ::std::nano> duration) {
+    ImuSensorServiceCalibrateZeroBiasRequestArguments arguments;
+    arguments.sensorId = sensorId;
+    arguments.duration = duration;
+    auto call = ::std::make_shared<ImuSensorServiceCalibrateZeroBiasCall>(
+        impl_->stub_, impl_->runtime_, encodeImuSensorServiceCalibrateZeroBiasRequest(arguments), impl_->calls_);
+    impl_->runtime_->retain_handler(call);
+    return call->start();
+}
+
+} // namespace rosa::hardware::detail
