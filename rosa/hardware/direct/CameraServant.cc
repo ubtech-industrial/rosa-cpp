@@ -1,12 +1,15 @@
 #include "rosa/hardware/direct/CameraServant.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 
-#include "rosa/detail/RemoteStateSource.h"
+#include "rosa/hardware/detail/StatePublisher.h"
+#include "rosa/hardware/direct/Common.h"
 #include "rosa/hardware/direct/detail/CameraCapture.h"
 #include "rosa/hardware/direct/detail/CameraWire.h"
 #include "rosa/hardware/direct/detail/OrderedPublisher.h"
@@ -14,230 +17,394 @@
 
 namespace rosa::hardware::direct {
 namespace {
-using ::rosa::direct::Loan;
-using ::rosa::direct::Reader;
-using TransportFailure = Failure<TransportError>;
-using Issue = ::rosa::Issue<TransportError>;
+using ::rosa::hardware::direct::Loan;
+using ::rosa::hardware::direct::Reader;
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
 template <class Value>
-using Source = ::rosa::detail::RemoteStateSource<Value, Issue>;
+using Source = ::rosa::hardware::detail::StatePublisher<Value, TransportError>;
 template <class Value>
-using Snapshot = ::rosa::StateSnapshot<Value, Issue>;
+using Snapshot = ::rosa::StateSnapshot<Value, TransportError>;
 
 tl::unexpected<TransportFailure> failure(TransportError error) {
     return tl::make_unexpected(TransportFailure(error));
 }
-// The failure of a result type, for either of its reasons.
+
 template <class Result, class Reason>
 tl::unexpected<typename Result::error_type> reject(Reason reason) {
     return tl::make_unexpected(typename Result::error_type(reason));
 }
 
-// kInvalidArgument for an id no camera can have, kNotFound for another camera.
-tl::optional<TransportError> cameraProblem(std::string_view requested, const std::string& own) noexcept {
+tl::optional<CameraService::OpFailureType> checkCameraId(std::string_view requested, const std::string& own) {
     if (requested.empty() || requested.size() > kMaxCameraIdLength)
-        return TransportError::kInvalidArgument;
+        return CameraService::OpFailureType(TransportError::kProtocol);
     if (requested != own)
-        return TransportError::kNotFound;
+        return CameraService::OpFailureType(CameraError::kCameraNotFound);
     return tl::nullopt;
-}
-
-TransportError reasonOf(const TransportFailure& failure) noexcept {
-    auto reason = failure.getIf<TransportError>();
-    return reason ? reason->get() : TransportError::kUnknown;
 }
 
 uint32_t bit(size_t stream) noexcept {
     return 1u << stream;
 }
 
-bool finiteGain(const StreamSettings& settings) noexcept {
-    return !settings.gain || std::isfinite(*settings.gain);
-}
-// Applies the given parameters onto current; false when one is not supported.
-template <class T>
-bool merge(tl::optional<T>& current, const tl::optional<T>& requested) {
-    if (!requested)
-        return true;
-    if (!current)
-        return false;
-    current = requested;
-    return true;
-}
-
-// Runs an apply hook; the publications it causes wait for the end of the call.
 template <class Call>
 auto hook(detail::OrderedPublisher& publisher, Call call) {
     detail::OrderedPublisher::Hold hold(publisher);
     return call();
 }
 
-CameraTimestamp wallClock() noexcept {
-    return std::chrono::time_point_cast<CameraTimestamp::duration>(std::chrono::system_clock::now());
-}
-
-// Fills in the stream ids the description may leave empty.
-CameraServant::Description complete(CameraServant::Description description) {
-    for (auto& stream : description.streams) {
-        const auto& id = stream.descriptor.streamId;
-        for (auto& profile : stream.profiles)
-            if (profile.streamId.empty())
-                profile.streamId = id;
-        if (stream.profile && stream.profile->streamId.empty())
-            stream.profile->streamId = id;
-        stream.settings.streamId = id;
-        if (stream.calibration)
-            stream.calibration->streamId = id;
-    }
-    return description;
-}
+struct RemoteLease {
+    uint64_t lastRequestId{0};
+    uint32_t mask{0};
+    std::chrono::steady_clock::time_point expiresAt{};
+};
 } // namespace
 
-struct CameraServant::State {
-    explicit State(Description described) : description(complete(std::move(described))) {
-        info.cameraId = description.cameraId;
-        info.type = description.type;
-        info.vendor = description.vendor;
-        info.model = description.model;
-        // Only the first kMaxStreams streams are served; a host refuses more.
+struct CameraServant::State : std::enable_shared_from_this<CameraServant::State> {
+    State(Description described, CameraServant* ownerPtr)
+        : description(std::move(described)),
+          owner(ownerPtr),
+          hostGeneration(static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 1ULL),
+          cameraIdInline(makeInlineString<kMaxCameraIdLength>(description.cameraId)) {
+        descriptor.cameraId = description.cameraId;
+        descriptor.mountingFrameId = description.mountingFrameId;
+        descriptor.vendor = description.vendor;
+        descriptor.model = description.model;
+        descriptor.supportsHardwareSync = description.supportsHardwareSync;
+
         const size_t count = std::min(description.streams.size(), kMaxStreams);
         for (size_t i = 0; i < count; ++i) {
             const auto& stream = description.streams[i];
-            info.supportedStreams.push_back(stream.descriptor);
-            profiles.push_back(stream.profile);
-            settings.push_back(stream.settings);
-            calibrations.push_back(stream.calibration);
-            settingsViews.push_back(std::make_unique<Source<StreamSettings>>());
-            // RemoteStateSource drops publishes while no observer is attached, so a late
-            // subscriber would never see the value; keep one idle observer on each source.
-            keepAlives.push_back(settingsViews.back()->view().observe([](const auto&) {}, [] {}));
-            settingsViews.back()->publish(Snapshot<StreamSettings>::current(stream.settings),
-                                          settingsViews.back()->session());
-            calibrationViews.push_back(std::make_unique<Source<CameraCalibration>>());
-            keepAlives.push_back(calibrationViews.back()->view().observe([](const auto&) {}, [] {}));
-            if (stream.calibration)
-                calibrationViews.back()->publish(Snapshot<CameraCalibration>::current(*stream.calibration),
-                                                 calibrationViews.back()->session());
+            descriptor.supportedStreams.push_back(stream.descriptor);
+            profiles.push_back(stream.initialProfile);
+            streamIdsInline.push_back(makeInlineString<kMaxStreamIdLength>(stream.descriptor.streamId));
+            frameIdsInline.push_back(makeInlineString<kMaxTextLength>(stream.descriptor.opticalFrameId));
+            nextSequences[i].store(1, std::memory_order_relaxed);
         }
-        keepAlives.push_back(statusView.view().observe([](const auto&) {}, [] {}));
-        statusView.publish(Snapshot<CameraStatus>::current(status()), statusView.session());
+        // Compute per-stream coupling masks.
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t mask = bit(i);
+            const auto& group = description.streams[i].couplingGroup;
+            if (!group.empty()) {
+                for (size_t j = 0; j < count; ++j)
+                    if (description.streams[j].couplingGroup == group)
+                        mask |= bit(j);
+            }
+            couplingMasks[i] = mask;
+        }
+        calibration = description.initialCalibration;
+        if (calibration) {
+            if (calibration->revision == 0)
+                calibration->revision = nextCalibrationRevision++;
+            else
+                nextCalibrationRevision = std::max(nextCalibrationRevision, calibration->revision + 1);
+            activeCalibrationRevision.store(calibration->revision, std::memory_order_release);
+        }
+        statusView.publish(Snapshot<CameraStatus>::current(status()));
+        calibrationView.publish(Snapshot<tl::optional<CameraCalibration>>::current(calibration));
     }
 
     size_t streamCount() const noexcept {
-        return settings.size();
+        return profiles.size();
     }
     const std::string& streamId(size_t stream) const noexcept {
         return description.streams[stream].descriptor.streamId;
     }
-    // The stream's index, or streamCount() when unknown.
     size_t indexOf(std::string_view id) const noexcept {
-        size_t index = 0;
-        while (index < streamCount() && streamId(index) != id)
-            ++index;
-        return index;
+        for (size_t i = 0; i < streamCount(); ++i)
+            if (streamId(i) == id)
+                return i;
+        return streamCount();
     }
-    // Indices of known, unique ids in request order; nullopt otherwise.
-    tl::optional<std::vector<size_t>> resolve(gsl::span<const std::string_view> ids) const {
+
+    // Validates non-empty, unique, known streamIds; returns indices in request order.
+    tl::expected<std::vector<size_t>, CameraError> resolveStreams(gsl::span<const std::string_view> ids) const {
+        if (ids.empty())
+            return tl::make_unexpected(CameraError::kInvalidParameters);
         std::vector<size_t> indices;
+        indices.reserve(ids.size());
         uint32_t seen = 0;
         for (const auto& id : ids) {
-            const size_t index = indexOf(id);
-            if (index == streamCount() || (seen & bit(index)) != 0)
-                return tl::nullopt;
-            seen |= bit(index);
-            indices.push_back(index);
+            if (id.empty())
+                return tl::make_unexpected(CameraError::kInvalidParameters);
+            const size_t idx = indexOf(id);
+            if (idx == streamCount())
+                return tl::make_unexpected(CameraError::kStreamNotFound);
+            if ((seen & bit(idx)) != 0)
+                return tl::make_unexpected(CameraError::kInvalidParameters);
+            seen |= bit(idx);
+            indices.push_back(idx);
         }
         return indices;
     }
-    std::vector<StreamId> idsOf(const std::vector<size_t>& indices) const {
+
+    std::vector<StreamId> idsForMask(uint32_t mask) const {
         std::vector<StreamId> ids;
-        for (size_t index : indices)
-            ids.emplace_back(streamId(index));
+        for (size_t i = 0; i < streamCount(); ++i)
+            if ((mask & bit(i)) != 0)
+                ids.push_back(streamIdsInline[i]);
         return ids;
     }
-    std::vector<size_t> activeIndices() const {
-        std::vector<size_t> indices;
+
+    // Caller holds stateMutex.
+    uint32_t desiredMaskLocked(std::chrono::steady_clock::time_point now) const noexcept {
+        uint32_t mask = 0;
         for (size_t i = 0; i < streamCount(); ++i)
-            if ((active & bit(i)) != 0)
-                indices.push_back(i);
-        return indices;
-    }
-    bool opened() const noexcept {
-        return state == CameraState::kOpen || state == CameraState::kStreaming;
+            if (localRefCount[i] > 0)
+                mask |= bit(i);
+        for (const auto& [sessionId, lease] : remoteLeases) {
+            if (lease.expiresAt > now)
+                mask |= lease.mask;
+        }
+        return mask;
     }
 
-    // The callers below hold stateMutex.
     CameraStatus status() const {
         CameraStatus value;
         value.cameraId = description.cameraId;
-        value.timestamp = wallClock();
+        value.sampledAt = uptimeNow();
         value.state = state;
-        for (size_t index : activeIndices())
-            value.activeStreams.push_back(streamId(index));
+        for (size_t i = 0; i < streamCount(); ++i)
+            if ((active & bit(i)) != 0)
+                value.activeStreams.insert(streamId(i));
         return value;
     }
-    void setActive(uint32_t streams) {
-        active = streams;
-        framesAccepted.store(streams, std::memory_order_release);
-        if (state == CameraState::kOpen && active != 0)
-            state = CameraState::kStreaming;
-        else if (state == CameraState::kStreaming && active == 0)
-            state = CameraState::kOpen;
-    }
-    // Queue the current value for local views, then remote readers when a
-    // host is attached; flushed once the caller holds no lock.
+
     void publishStatus() {
         publisher.enqueue([this, value = status()] {
-            statusView.publish(Snapshot<CameraStatus>::current(value), statusView.session());
+            statusView.publish(Snapshot<CameraStatus>::current(value));
             if (auto attached = std::atomic_load(&port))
                 (void)attached->writeStatus(value);
         });
     }
-    void publishSettings(size_t stream) {
-        publisher.enqueue([this, stream, value = settings[stream]] {
-            settingsViews[stream]->publish(Snapshot<StreamSettings>::current(value), settingsViews[stream]->session());
+
+    void publishCalibration() {
+        publisher.enqueue([this, value = calibration] {
+            calibrationView.publish(Snapshot<tl::optional<CameraCalibration>>::current(value));
             if (auto attached = std::atomic_load(&port))
-                (void)attached->writeStreamSettings(stream, value);
+                (void)attached->writeCalibration(value);
         });
     }
-    void publishCalibration(size_t stream) {
-        publisher.enqueue([this, stream, value = *calibrations[stream]] {
-            calibrationViews[stream]->publish(Snapshot<CameraCalibration>::current(value),
-                                              calibrationViews[stream]->session());
-            if (auto attached = std::atomic_load(&port))
-                (void)attached->writeCalibration(stream, value);
-        });
+
+    // Reconciles active streams with desired mask. Caller holds applyMutex and FlushOnExit.
+    // Returns error only on expansion failure; shrinking failures transition to kFaulted.
+    tl::expected<void, CameraError> reconcileLocked(bool isRelease) {
+        uint32_t current = 0;
+        uint32_t target = 0;
+        bool faultTeardown = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (destroyed)
+                return {};
+            target = desiredMaskLocked(std::chrono::steady_clock::now());
+            if (state == CameraState::kFaulted) {
+                if (!isRelease)
+                    return tl::make_unexpected(CameraError::kHardwareFault);
+                if (target != 0 || hwActive == 0)
+                    return {};
+                // Last consumer released while faulted: tear down hardware cleanly.
+                current = hwActive;
+                faultTeardown = true;
+            } else {
+                current = active;
+                if (current == target && hwActive == target)
+                    return {};
+                // Stop accepting frames for streams being deactivated before calling the driver hook.
+                const uint32_t remaining = current & target;
+                framesAccepted.store(remaining, std::memory_order_release);
+            }
+        }
+        const auto currentIds = idsForMask(current);
+        const auto targetIds = idsForMask(target);
+        auto res = hook(publisher, [&] { return owner->applyActiveStreams(currentIds, targetIds); });
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if (faultTeardown) {
+            if (res)
+                hwActive = 0;
+            return {};
+        }
+        if (!res) {
+            if (isRelease) {
+                // Never swallow stop failure: transition to Faulted.
+                state = CameraState::kFaulted;
+                active = 0;
+                framesAccepted.store(0, std::memory_order_release);
+                publishStatus();
+                return {};
+            }
+            // Restore framesAccepted for streams that remained active.
+            framesAccepted.store(active, std::memory_order_release);
+            return tl::make_unexpected(res.error());
+        }
+        if (state == CameraState::kFaulted) {
+            active = 0;
+            framesAccepted.store(0, std::memory_order_release);
+            return isRelease ? tl::expected<void, CameraError>{} : tl::make_unexpected(CameraError::kHardwareFault);
+        }
+        active = target;
+        hwActive = target;
+        framesAccepted.store(active, std::memory_order_release);
+        state = (active != 0) ? CameraState::kActive : CameraState::kStandby;
+        publishStatus();
+        return {};
+    }
+
+    tl::expected<std::shared_ptr<void>, CameraError> acquireLocal(const std::vector<size_t>& indices) {
+        detail::OrderedPublisher::FlushOnExit flush(publisher);
+        std::lock_guard<std::mutex> apply(applyMutex);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (destroyed)
+                return tl::make_unexpected(CameraError::kHardwareFault);
+            if (state == CameraState::kFaulted)
+                return tl::make_unexpected(CameraError::kHardwareFault);
+            for (size_t idx : indices)
+                ++localRefCount[idx];
+        }
+        if (auto ok = reconcileLocked(false); !ok) {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            for (size_t idx : indices)
+                if (localRefCount[idx] > 0)
+                    --localRefCount[idx];
+            return tl::make_unexpected(ok.error());
+        }
+        auto weak = weak_from_this();
+        struct Guard {
+            Guard(std::weak_ptr<State> s, std::vector<size_t> idx) : state(std::move(s)), indices(std::move(idx)) {
+            }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+            ~Guard() {
+                if (auto locked = state.lock())
+                    locked->releaseLocal(indices);
+            }
+            std::weak_ptr<State> state;
+            std::vector<size_t> indices;
+        };
+        return std::make_shared<Guard>(std::move(weak), indices);
+    }
+
+    void releaseLocal(const std::vector<size_t>& indices) noexcept {
+        detail::OrderedPublisher::FlushOnExit flush(publisher);
+        std::lock_guard<std::mutex> apply(applyMutex);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            for (size_t idx : indices)
+                if (localRefCount[idx] > 0)
+                    --localRefCount[idx];
+            if (destroyed)
+                return;
+        }
+        (void)reconcileLocked(true);
+    }
+
+    tl::expected<uint64_t, CameraError> upsertRemoteLease(uint64_t clientSessionId, uint64_t requestId,
+                                                          gsl::span<const std::string_view> streamIds,
+                                                          std::chrono::nanoseconds ttl) {
+        if (clientSessionId == 0 || ttl <= std::chrono::nanoseconds::zero())
+            return tl::make_unexpected(CameraError::kInvalidParameters);
+        uint32_t newMask = 0;
+        if (!streamIds.empty()) {
+            auto indices = resolveStreams(streamIds);
+            if (!indices)
+                return tl::make_unexpected(indices.error());
+            for (size_t idx : *indices)
+                newMask |= bit(idx);
+        }
+        detail::OrderedPublisher::FlushOnExit flush(publisher);
+        std::lock_guard<std::mutex> apply(applyMutex);
+        tl::optional<RemoteLease> prev;
+        bool hadPrev = false;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (destroyed)
+                return tl::make_unexpected(CameraError::kHardwareFault);
+            auto it = remoteLeases.find(clientSessionId);
+            if (it != remoteLeases.end()) {
+                if (requestId < it->second.lastRequestId)
+                    return hostGeneration; // Stale out-of-order request; ignore idempotently.
+                prev = it->second;
+                hadPrev = true;
+            }
+            if (newMask == 0) {
+                remoteLeases.erase(clientSessionId);
+            } else {
+                remoteLeases[clientSessionId] = RemoteLease{requestId, newMask, now + ttl};
+            }
+        }
+        const bool isRelease = (newMask == 0);
+        if (auto ok = reconcileLocked(isRelease); !ok) {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (hadPrev)
+                remoteLeases[clientSessionId] = *prev;
+            else
+                remoteLeases.erase(clientSessionId);
+            return tl::make_unexpected(ok.error());
+        }
+        return hostGeneration;
+    }
+
+    void expireRemoteLeases() noexcept {
+        const auto now = std::chrono::steady_clock::now();
+        bool anyExpired = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (destroyed)
+                return;
+            for (auto it = remoteLeases.begin(); it != remoteLeases.end();) {
+                if (it->second.expiresAt <= now) {
+                    it = remoteLeases.erase(it);
+                    anyExpired = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (!anyExpired)
+            return;
+        detail::OrderedPublisher::FlushOnExit flush(publisher);
+        std::lock_guard<std::mutex> apply(applyMutex);
+        (void)reconcileLocked(true);
     }
 
     const Description description;
-    CameraDeviceInfo info;
-    // Serializes the calls that reach the apply hooks.
+    CameraServant* const owner;
+    const uint64_t hostGeneration;
+    const CameraId cameraIdInline;
+    CameraDescriptor descriptor;
+    std::vector<StreamId> streamIdsInline;
+    std::vector<FrameId> frameIdsInline;
+    std::array<uint32_t, kMaxStreams> couplingMasks{};
+    std::array<uint32_t, kMaxStreams> localRefCount{};
+    std::unordered_map<uint64_t, RemoteLease> remoteLeases;
     std::mutex applyMutex;
-    // Guards the state below and orders its publication; never held across a
-    // hook or while publishing.
     std::mutex stateMutex;
-    // Publishes in state order outside both locks, so observe callbacks of
-    // local views may call the servant.
     detail::OrderedPublisher publisher;
-    CameraState state{CameraState::kClosed};
-    // Running streams, one bit per stream index.
+    bool destroyed{false};
+    CameraState state{CameraState::kStandby};
     uint32_t active{0};
-    // The streams frames may be written to, read without the lock. Set once a
-    // start hook succeeded, cleared before a stop or close hook runs.
+    uint32_t hwActive{0};
     std::atomic<uint32_t> framesAccepted{0};
-    std::vector<tl::optional<StreamProfile>> profiles;
-    std::vector<StreamSettings> settings;
-    std::vector<tl::optional<CameraCalibration>> calibrations;
+    std::array<std::atomic<uint64_t>, kMaxStreams> nextSequences{};
+    std::vector<StreamProfile> profiles;
+    tl::optional<CameraCalibration> calibration;
+    uint64_t nextCalibrationRevision{1};
+    std::atomic<uint64_t> activeCalibrationRevision{0};
     Source<CameraStatus> statusView;
-    std::vector<std::unique_ptr<Source<StreamSettings>>> settingsViews;
-    std::vector<std::unique_ptr<Source<CameraCalibration>>> calibrationViews;
-    std::vector<::rosa::Subscription> keepAlives;
+    Source<tl::optional<CameraCalibration>> calibrationView;
     std::shared_ptr<detail::CameraServantPort> port;
 };
 
-CameraServant::CameraServant(Description description) : state_(std::make_unique<State>(std::move(description))) {
+CameraServant::CameraServant(Description description) : state_(std::make_shared<State>(std::move(description), this)) {
 }
 
-CameraServant::~CameraServant() = default;
+CameraServant::~CameraServant() {
+    std::lock_guard<std::mutex> apply(state_->applyMutex);
+    std::lock_guard<std::mutex> lock(state_->stateMutex);
+    state_->destroyed = true;
+    state_->framesAccepted.store(0, std::memory_order_release);
+}
 
 const std::string& CameraServant::cameraId() const noexcept {
     return state_->description.cameraId;
@@ -247,366 +414,141 @@ const CameraServant::Description& CameraServant::description() const noexcept {
     return state_->description;
 }
 
-tl::expected<std::vector<CameraDeviceInfo>, CameraService::FailureType> CameraServant::listCameras() {
-    return std::vector<CameraDeviceInfo>{state_->info};
+tl::expected<std::vector<CameraDescriptor>, CameraService::FailureType> CameraServant::listDescriptors() const {
+    return std::vector<CameraDescriptor>{state_->descriptor};
 }
 
-tl::expected<std::vector<std::string>, CameraService::FailureType> CameraServant::listCameraIds() {
-    return std::vector<std::string>{cameraId()};
+tl::expected<tl::optional<CameraDescriptor>, CameraService::FailureType> CameraServant::queryDescriptor(
+    std::string_view cameraId) const {
+    if (cameraId.empty() || cameraId.size() > kMaxCameraIdLength)
+        return failure(TransportError::kProtocol);
+    if (cameraId != this->cameraId())
+        return tl::optional<CameraDescriptor>{};
+    return tl::optional<CameraDescriptor>(state_->descriptor);
 }
 
-tl::expected<tl::optional<CameraDeviceInfo>, CameraService::FailureType> CameraServant::getDeviceInfo(
-    std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId())) {
-        if (*problem == TransportError::kNotFound)
-            return tl::optional<CameraDeviceInfo>{};
-        return failure(*problem);
-    }
-    return tl::optional<CameraDeviceInfo>(state_->info);
-}
-
-CameraControlResult CameraServant::open(std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId())) {
-        if (*problem == TransportError::kNotFound)
-            return reject<CameraControlResult>(CameraControlError::kDeviceNotFound);
-        return reject<CameraControlResult>(*problem);
-    }
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kFaulted)
-            return reject<CameraControlResult>(CameraControlError::kHardwareFault);
-        if (state.opened())
-            return {};
-    }
-    auto result = hook(state.publisher, [&] { return applyOpen(); });
-    if (!result)
-        return reject<CameraControlResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.state = CameraState::kOpen;
-    state.publishStatus();
-    return {};
-}
-
-tl::expected<void, CameraService::FailureType> CameraServant::close(std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kClosed)
-            return {};
-        state.framesAccepted.store(0, std::memory_order_release);
-    }
-    hook(state.publisher, [&] { applyClose(); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.state = CameraState::kClosed;
-    state.setActive(0);
-    state.publishStatus();
-    return {};
-}
-
-tl::expected<CameraStatusView, CameraService::FailureType> CameraServant::observeStatus(std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
+tl::expected<CameraStatusView, CameraService::OpFailureType> CameraServant::observeStatus(
+    std::string_view cameraId) const {
+    if (auto problem = checkCameraId(cameraId, this->cameraId()))
+        return tl::make_unexpected(*problem);
     return state_->statusView.view();
 }
 
-StreamControlResult CameraServant::startStreams(std::string_view cameraId,
-                                                gsl::span<const std::string_view> streamIds) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return reject<StreamControlResult>(*problem);
-    if (streamIds.empty())
-        return reject<StreamControlResult>(TransportError::kInvalidArgument);
-    auto& state = *state_;
-    auto streams = state.resolve(streamIds);
-    if (!streams)
-        return reject<StreamControlResult>(StreamControlError::kStreamNotFound);
-    uint32_t starting = 0;
-    for (size_t stream : *streams)
-        starting |= bit(stream);
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kClosed)
-            return reject<StreamControlResult>(StreamControlError::kCameraNotOpen);
-        if (state.state == CameraState::kFaulted)
-            return reject<StreamControlResult>(StreamControlError::kHardwareFault);
-        if ((state.active & starting) != 0)
-            return reject<StreamControlResult>(StreamControlError::kStreamAlreadyActive);
-    }
-    // Frames of these streams are accepted only once the camera reports them running.
-    auto result = hook(state.publisher, [&] { return applyStartStreams(state.idsOf(*streams)); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (!result)
-        return reject<StreamControlResult>(result.error());
-    // writeFault from inside the hook wins over its success.
-    if (state.state == CameraState::kFaulted)
-        return reject<StreamControlResult>(StreamControlError::kHardwareFault);
-    state.setActive(state.active | starting);
-    state.publishStatus();
-    return {};
+tl::expected<CameraCalibrationView, CameraService::OpFailureType> CameraServant::observeCalibration(
+    std::string_view cameraId) const {
+    if (auto problem = checkCameraId(cameraId, this->cameraId()))
+        return tl::make_unexpected(*problem);
+    return state_->calibrationView.view();
 }
 
-tl::expected<void, CameraService::FailureType> CameraServant::stopStreams(std::string_view cameraId,
-                                                                          gsl::span<const std::string_view> streamIds) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    if (streamIds.empty())
-        return failure(TransportError::kInvalidArgument);
-    auto& state = *state_;
-    auto streams = state.resolve(streamIds);
-    if (!streams)
-        return failure(TransportError::kInvalidArgument);
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    std::vector<size_t> stopping;
-    uint32_t stopped = 0;
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        for (size_t stream : *streams)
-            if ((state.active & bit(stream)) != 0) {
-                stopping.push_back(stream);
-                stopped |= bit(stream);
-            }
-        if (stopping.empty())
-            return {};
-        state.framesAccepted.store(state.active & ~stopped, std::memory_order_release);
-    }
-    hook(state.publisher, [&] { applyStopStreams(state.idsOf(stopping)); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.setActive(state.active & ~stopped);
-    state.publishStatus();
-    return {};
-}
-
-tl::expected<void, CameraService::FailureType> CameraServant::stopAllStreams(std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    std::vector<size_t> stopping;
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        stopping = state.activeIndices();
-        if (stopping.empty())
-            return {};
-        state.framesAccepted.store(0, std::memory_order_release);
-    }
-    hook(state.publisher, [&] { applyStopStreams(state.idsOf(stopping)); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.setActive(0);
-    state.publishStatus();
-    return {};
-}
-
-CaptureResult CameraServant::captureFrame(std::string_view cameraId, std::string_view streamId,
-                                          std::chrono::nanoseconds timeout) {
-    auto frames = captureFrames(cameraId, gsl::span<const std::string_view>(&streamId, 1), timeout);
-    if (!frames)
-        return tl::make_unexpected(frames.error());
-    return std::move(frames->front());
-}
-
-CapturesResult CameraServant::captureFrames(std::string_view cameraId, gsl::span<const std::string_view> streamIds,
-                                            std::chrono::nanoseconds timeout) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return reject<CapturesResult>(*problem);
-    if (streamIds.empty())
-        return reject<CapturesResult>(TransportError::kInvalidArgument);
-    auto& state = *state_;
-    auto streams = state.resolve(streamIds);
-    if (!streams)
-        return reject<CapturesResult>(CaptureError::kStreamNotFound);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kClosed)
-            return reject<CapturesResult>(CaptureError::kCameraNotOpen);
-        if (state.state == CameraState::kFaulted)
-            return reject<CapturesResult>(CaptureError::kHardwareFault);
-        for (size_t stream : *streams)
-            if ((state.active & bit(stream)) == 0)
-                return reject<CapturesResult>(CaptureError::kStreamNotActive);
-    }
-    auto port = std::atomic_load(&state.port);
-    if (!port)
-        return reject<CapturesResult>(TransportError::kUnavailable);
-    std::vector<Reader<CameraFrame>> readers;
-    for (size_t stream : *streams) {
-        auto reader = port->openFrames(stream);
-        if (!reader)
-            return reject<CapturesResult>(reasonOf(reader.error()));
-        readers.push_back(std::move(*reader));
-    }
-    return detail::readNextFrames(readers, timeout);
-}
-
-tl::expected<Reader<CameraFrame>, CameraService::FailureType> CameraServant::streamFrames(std::string_view cameraId,
-                                                                                          std::string_view streamId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    const size_t stream = state_->indexOf(streamId);
-    if (stream == state_->streamCount())
-        return failure(TransportError::kNotFound);
+tl::expected<CameraFrameStream, CameraService::OpFailureType> CameraServant::observeFrames(
+    std::string_view cameraId, gsl::span<const std::string_view> streamIds) const {
+    if (auto problem = checkCameraId(cameraId, this->cameraId()))
+        return tl::make_unexpected(*problem);
+    auto indices = state_->resolveStreams(streamIds);
+    if (!indices)
+        return reject<tl::expected<CameraFrameStream, OpFailureType>>(indices.error());
     auto port = std::atomic_load(&state_->port);
     if (!port)
-        return failure(TransportError::kUnavailable);
-    return port->openFrames(stream);
+        return reject<tl::expected<CameraFrameStream, OpFailureType>>(TransportError::kDisconnected);
+
+    // Open readers BEFORE activating demand so we don't miss the first frames.
+    std::vector<Reader<CameraFrame>> readers;
+    readers.reserve(indices->size());
+    for (size_t idx : *indices) {
+        auto reader = port->openFrames(idx);
+        if (!reader) {
+            auto reason = reader.error().getIf<TransportError>();
+            return tl::make_unexpected(OpFailureType(reason ? *reason : TransportError::kUnknown, reader.error().code(),
+                                                     reader.error().message()));
+        }
+        readers.push_back(std::move(*reader));
+    }
+
+    auto guard = state_->acquireLocal(*indices);
+    if (!guard)
+        return reject<tl::expected<CameraFrameStream, OpFailureType>>(guard.error());
+
+    auto stream = detail::CameraFrameStreamAccess::make(std::move(readers), std::move(*guard));
+    if (!stream) {
+        auto reason = stream.error().getIf<TransportError>();
+        return tl::make_unexpected(OpFailureType(reason ? *reason : TransportError::kUnknown, stream.error().code(),
+                                                 stream.error().message()));
+    }
+    return std::move(*stream);
 }
 
-tl::expected<std::vector<StreamProfile>, CameraService::FailureType> CameraServant::listSupportedStreamProfiles(
-    std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    std::vector<StreamProfile> profiles;
-    for (size_t i = 0; i < state_->streamCount(); ++i)
-        for (const auto& profile : state_->description.streams[i].profiles)
-            profiles.push_back(profile);
-    return profiles;
+tl::expected<CameraFrameSet, CameraService::OpFailureType> CameraServant::captureFrames(
+    std::string_view cameraId, gsl::span<const std::string_view> streamIds,
+    tl::optional<std::chrono::nanoseconds> timeout) const {
+    if (timeout && *timeout <= std::chrono::nanoseconds::zero())
+        return reject<tl::expected<CameraFrameSet, OpFailureType>>(CameraError::kInvalidParameters);
+    const auto effectiveTimeout = timeout ? *timeout : kDefaultCaptureTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + effectiveTimeout;
+    auto stream = observeFrames(cameraId, streamIds);
+    if (!stream)
+        return tl::make_unexpected(stream.error());
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::nanoseconds::zero())
+        return reject<tl::expected<CameraFrameSet, OpFailureType>>(CameraError::kTimeout);
+    auto frameSet = stream->read(remaining);
+    if (!frameSet) {
+        auto reason = frameSet.error().getIf<TransportError>();
+        if (reason && *reason == TransportError::kTimeout)
+            return reject<tl::expected<CameraFrameSet, OpFailureType>>(CameraError::kTimeout);
+        return tl::make_unexpected(OpFailureType(reason ? *reason : TransportError::kUnknown, frameSet.error().code(),
+                                                 frameSet.error().message()));
+    }
+    return std::move(*frameSet);
 }
 
-tl::expected<tl::optional<StreamProfile>, CameraService::FailureType> CameraServant::getStreamProfile(
-    std::string_view cameraId, std::string_view streamId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
+tl::expected<StreamProfile, CameraService::OpFailureType> CameraServant::queryStreamProfile(
+    std::string_view cameraId, std::string_view streamId) const {
+    if (auto problem = checkCameraId(cameraId, this->cameraId()))
+        return tl::make_unexpected(*problem);
+    const size_t stream = state_->indexOf(streamId);
+    if (stream == state_->streamCount())
+        return reject<tl::expected<StreamProfile, OpFailureType>>(CameraError::kStreamNotFound);
+    std::lock_guard<std::mutex> lock(state_->stateMutex);
+    return state_->profiles[stream];
+}
+
+CameraResult CameraServant::setStreamProfile(std::string_view cameraId, std::string_view streamId,
+                                             const StreamProfile& profile) {
+    if (auto problem = checkCameraId(cameraId, this->cameraId()))
+        return tl::make_unexpected(*problem);
+    if (profile.widthPx == 0 || profile.heightPx == 0 || !std::isfinite(profile.frameRateHz) ||
+        profile.frameRateHz <= 0.0 || profile.encoding.empty())
+        return reject<CameraResult>(CameraError::kInvalidParameters);
     auto& state = *state_;
     const size_t stream = state.indexOf(streamId);
     if (stream == state.streamCount())
-        return tl::optional<StreamProfile>{};
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    return state.profiles[stream];
-}
+        return reject<CameraResult>(CameraError::kStreamNotFound);
 
-StreamProfileResult CameraServant::setStreamProfile(std::string_view cameraId, const StreamProfile& profile) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return reject<StreamProfileResult>(*problem);
-    auto& state = *state_;
-    const size_t stream = state.indexOf(profile.streamId);
-    if (stream == state.streamCount())
-        return reject<StreamProfileResult>(StreamProfileError::kStreamNotFound);
+    bool supported = false;
+    for (const auto& candidate : state.description.streams[stream].descriptor.supportedProfiles) {
+        if (detail::sameProfile(candidate, profile)) {
+            supported = true;
+            break;
+        }
+    }
+    if (!supported)
+        return reject<CameraResult>(CameraError::kUnsupportedProfile);
+
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> apply(state.applyMutex);
     {
         std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kClosed)
-            return reject<StreamProfileResult>(StreamProfileError::kCameraNotOpen);
         if (state.state == CameraState::kFaulted)
-            return reject<StreamProfileResult>(StreamProfileError::kHardwareFault);
-        if ((state.active & bit(stream)) != 0)
-            return reject<StreamProfileResult>(StreamProfileError::kStreamAlreadyActive);
+            return reject<CameraResult>(CameraError::kHardwareFault);
+        if ((state.active & state.couplingMasks[stream]) != 0)
+            return reject<CameraResult>(CameraError::kStreamInUse);
     }
-    bool supported = false;
-    for (const auto& candidate : state.description.streams[stream].profiles)
-        supported = supported || detail::sameProfile(candidate, profile);
-    if (!supported)
-        return reject<StreamProfileResult>(StreamProfileError::kUnsupportedProfile);
-    auto result = hook(state.publisher, [&] { return applyStreamProfile(profile); });
+    auto result = hook(state.publisher, [&] { return applyStreamProfile(state.streamIdsInline[stream], profile); });
     if (!result)
-        return reject<StreamProfileResult>(result.error());
+        return reject<CameraResult>(result.error());
     std::lock_guard<std::mutex> lock(state.stateMutex);
     state.profiles[stream] = profile;
-    return {};
-}
-
-tl::expected<StreamSettingsView, CameraService::FailureType> CameraServant::observeStreamSettings(
-    std::string_view cameraId, std::string_view streamId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    const size_t stream = state_->indexOf(streamId);
-    if (stream == state_->streamCount())
-        return failure(TransportError::kNotFound);
-    return state_->settingsViews[stream]->view();
-}
-
-StreamSettingsResult CameraServant::setStreamSettings(std::string_view cameraId, const StreamSettings& settings) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return reject<StreamSettingsResult>(*problem);
-    if (!detail::anyParameter(settings))
-        return reject<StreamSettingsResult>(TransportError::kInvalidArgument);
-    auto& state = *state_;
-    const size_t stream = state.indexOf(settings.streamId);
-    if (stream == state.streamCount())
-        return reject<StreamSettingsResult>(StreamSettingsError::kStreamNotFound);
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    StreamSettings merged;
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.state == CameraState::kClosed)
-            return reject<StreamSettingsResult>(StreamSettingsError::kCameraNotOpen);
-        if (state.state == CameraState::kFaulted)
-            return reject<StreamSettingsResult>(StreamSettingsError::kHardwareFault);
-        merged = state.settings[stream];
-    }
-    if (!merge(merged.autoExposure, settings.autoExposure) || !merge(merged.exposureTimeUs, settings.exposureTimeUs) ||
-        !merge(merged.gain, settings.gain) || !merge(merged.autoWhiteBalance, settings.autoWhiteBalance) ||
-        !merge(merged.whiteBalanceTemperature, settings.whiteBalanceTemperature))
-        return reject<StreamSettingsResult>(StreamSettingsError::kUnsupportedParameter);
-    if (!finiteGain(merged))
-        return reject<StreamSettingsResult>(StreamSettingsError::kParameterOutOfRange);
-    auto result = hook(state.publisher, [&] { return applyStreamSettings(merged); });
-    if (!result)
-        return reject<StreamSettingsResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.settings[stream] = merged;
-    state.publishSettings(stream);
-    return {};
-}
-
-tl::expected<std::vector<CameraCalibration>, CameraService::FailureType> CameraServant::listCalibrations(
-    std::string_view cameraId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    std::lock_guard<std::mutex> lock(state_->stateMutex);
-    std::vector<CameraCalibration> calibrations;
-    for (const auto& calibration : state_->calibrations)
-        if (calibration)
-            calibrations.push_back(*calibration);
-    return calibrations;
-}
-
-tl::expected<CameraCalibrationView, CameraService::FailureType> CameraServant::observeCalibration(
-    std::string_view cameraId, std::string_view streamId) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return failure(*problem);
-    const size_t stream = state_->indexOf(streamId);
-    if (stream == state_->streamCount())
-        return failure(TransportError::kNotFound);
-    return state_->calibrationViews[stream]->view();
-}
-
-CalibrationResult CameraServant::setCalibration(std::string_view cameraId, const CameraCalibration& calibration) {
-    if (auto problem = cameraProblem(cameraId, this->cameraId()))
-        return reject<CalibrationResult>(*problem);
-    auto& state = *state_;
-    const size_t stream = state.indexOf(calibration.streamId);
-    if (stream == state.streamCount())
-        return reject<CalibrationResult>(CalibrationError::kStreamNotFound);
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        // CalibrationError has no fault of its own: a faulted camera is not open.
-        if (!state.opened())
-            return reject<CalibrationResult>(CalibrationError::kCameraNotOpen);
-    }
-    if (!detail::validCalibrationData(calibration))
-        return reject<CalibrationResult>(CalibrationError::kInvalidCalibrationData);
-    CameraCalibration stamped = calibration;
-    if (stamped.timestamp == CameraTimestamp{})
-        stamped.timestamp = wallClock();
-    auto result = hook(state.publisher, [&] { return applyCalibration(stamped); });
-    if (!result)
-        return reject<CalibrationResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.calibrations[stream] = std::move(stamped);
-    state.publishCalibration(stream);
     return {};
 }
 
@@ -615,28 +557,47 @@ tl::expected<Loan<CameraFrame>, CameraService::FailureType> CameraServant::loanF
     auto& state = *state_;
     const size_t stream = state.indexOf(streamId);
     if (stream == state.streamCount())
-        return failure(TransportError::kNotFound);
+        return failure(TransportError::kPeerFault);
     if (bytes == 0 || bytes > state.description.streams[stream].maxFrameBytes)
-        return failure(TransportError::kOutOfRange);
+        return failure(TransportError::kProtocol);
     if ((state.framesAccepted.load(std::memory_order_acquire) & bit(stream)) == 0)
-        return failure(TransportError::kFailedPrecondition);
+        return failure(TransportError::kProtocol);
     auto port = std::atomic_load(&state.port);
     if (!port)
-        return failure(TransportError::kUnavailable);
-    return port->loanFrame(stream, bytes);
+        return failure(TransportError::kDisconnected);
+    auto loan = port->loanFrame(stream, bytes);
+    if (!loan)
+        return tl::make_unexpected(loan.error());
+    const uint64_t rev = state.activeCalibrationRevision.load(std::memory_order_acquire);
+    if (rev > 0)
+        (*loan)->calibrationRevision = rev;
+    else
+        (*loan)->calibrationRevision.reset();
+    return loan;
 }
 
-tl::expected<void, CameraService::FailureType> CameraServant::writeFrame(Loan<CameraFrame>&& frame) {
-    // Consumed on every outcome.
+tl::expected<void, CameraService::FailureType> CameraServant::writeFrame(Loan<CameraFrame>&& frame,
+                                                                         uint64_t hardwareSyncGroup) {
     Loan<CameraFrame> consumed(std::move(frame));
     auto port = std::atomic_load(&state_->port);
     if (!port)
-        return failure(TransportError::kUnavailable);
+        return failure(TransportError::kDisconnected);
     const auto stream = port->streamOf(consumed);
     if (!stream)
-        return failure(TransportError::kInvalidArgument);
+        return failure(TransportError::kProtocol);
     if ((state_->framesAccepted.load(std::memory_order_acquire) & bit(*stream)) == 0)
-        return failure(TransportError::kFailedPrecondition);
+        return failure(TransportError::kProtocol);
+    consumed->cameraId = state_->cameraIdInline;
+    consumed->streamId = state_->streamIdsInline[*stream];
+    if (consumed->frameId.empty())
+        consumed->frameId = state_->frameIdsInline[*stream];
+    if (consumed->sequence == 0)
+        consumed->sequence = state_->nextSequences[*stream].fetch_add(1, std::memory_order_relaxed);
+    if (consumed->sampledAt == Uptime{})
+        consumed->sampledAt = uptimeNow();
+    detail::CameraFrameBinder::setSyncGroupId(*consumed, hardwareSyncGroup);
+    if (!consumed->valid())
+        return failure(TransportError::kProtocol);
     return port->writeFrame(std::move(consumed));
 }
 
@@ -644,42 +605,63 @@ tl::expected<void, CameraService::FailureType> CameraServant::writeFault() {
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (state.state == CameraState::kClosed)
-        return failure(TransportError::kFailedPrecondition);
     state.state = CameraState::kFaulted;
-    state.setActive(0);
+    state.active = 0;
+    state.framesAccepted.store(0, std::memory_order_release);
     state.publishStatus();
     return {};
 }
 
-tl::expected<void, CameraService::FailureType> CameraServant::writeStreamSettings(const StreamSettings& settings) {
+tl::expected<void, CameraService::FailureType> CameraServant::writeRecovered() {
     auto& state = *state_;
-    const size_t stream = state.indexOf(settings.streamId);
-    if (stream == state.streamCount())
-        return failure(TransportError::kNotFound);
-    if (!finiteGain(settings))
-        return failure(TransportError::kInvalidArgument);
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.settings[stream] = settings;
-    state.publishSettings(stream);
+    std::lock_guard<std::mutex> apply(state.applyMutex);
+    uint32_t desired = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        if (state.state != CameraState::kFaulted)
+            return {};
+        state.state = CameraState::kStandby;
+        state.active = 0;
+        state.framesAccepted.store(0, std::memory_order_release);
+        desired = state.desiredMaskLocked(std::chrono::steady_clock::now());
+        if (desired == 0) {
+            state.publishStatus();
+            return {};
+        }
+    }
+    if (auto ok = state.reconcileLocked(false); !ok) {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        state.state = CameraState::kFaulted;
+        state.active = 0;
+        state.framesAccepted.store(0, std::memory_order_release);
+        state.publishStatus();
+    }
     return {};
 }
 
-tl::expected<void, CameraService::FailureType> CameraServant::writeCalibration(const CameraCalibration& calibration) {
+tl::expected<void, CameraService::FailureType> CameraServant::writeCalibration(
+    tl::optional<CameraCalibration> calibration) {
+    if (calibration) {
+        if (!detail::validCalibrationData(*calibration))
+            return failure(TransportError::kProtocol);
+        if (calibration->calibratedAt == WallTimestamp{})
+            calibration->calibratedAt = wallClockNow();
+    }
     auto& state = *state_;
-    const size_t stream = state.indexOf(calibration.streamId);
-    if (stream == state.streamCount())
-        return failure(TransportError::kNotFound);
-    if (!detail::validCalibrationData(calibration))
-        return failure(TransportError::kInvalidArgument);
-    CameraCalibration stamped = calibration;
-    if (stamped.timestamp == CameraTimestamp{})
-        stamped.timestamp = wallClock();
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.calibrations[stream] = std::move(stamped);
-    state.publishCalibration(stream);
+    if (calibration) {
+        if (calibration->revision == 0)
+            calibration->revision = state.nextCalibrationRevision++;
+        else
+            state.nextCalibrationRevision = std::max(state.nextCalibrationRevision, calibration->revision + 1);
+        state.activeCalibrationRevision.store(calibration->revision, std::memory_order_release);
+    } else {
+        state.activeCalibrationRevision.store(0, std::memory_order_release);
+    }
+    state.calibration = std::move(calibration);
+    state.publishCalibration();
     return {};
 }
 
@@ -696,18 +678,10 @@ bool ServantAccess::attach(CameraServant& servant, std::shared_ptr<CameraServant
     std::shared_ptr<CameraServantPort> none;
     if (!std::atomic_compare_exchange_strong(&state.port, &none, port))
         return false;
-    // Remote readers start from the same values as local views, queued after
-    // any change still waiting so the port ends on the latest value.
-    std::vector<tl::optional<CameraCalibration>> calibrations = state.calibrations;
-    state.publisher.enqueue(
-        [port, status = state.status(), settings = state.settings, calibrations = std::move(calibrations)] {
-            (void)port->writeStatus(status);
-            for (size_t stream = 0; stream < settings.size(); ++stream) {
-                (void)port->writeStreamSettings(stream, settings[stream]);
-                if (calibrations[stream])
-                    (void)port->writeCalibration(stream, *calibrations[stream]);
-            }
-        });
+    state.publisher.enqueue([port, status = state.status(), calibration = state.calibration] {
+        (void)port->writeStatus(status);
+        (void)port->writeCalibration(calibration);
+    });
     return true;
 }
 
@@ -717,6 +691,17 @@ void ServantAccess::detach(CameraServant& servant, const CameraServantPort& port
     auto current = std::atomic_load(&state.port);
     if (current.get() == &port)
         (void)std::atomic_compare_exchange_strong(&state.port, &current, std::shared_ptr<CameraServantPort>{});
+}
+
+tl::expected<uint64_t, CameraError> ServantAccess::upsertCameraLease(CameraServant& servant, uint64_t clientSessionId,
+                                                                     uint64_t requestId,
+                                                                     gsl::span<const std::string_view> streamIds,
+                                                                     std::chrono::nanoseconds ttl) {
+    return servant.state_->upsertRemoteLease(clientSessionId, requestId, streamIds, ttl);
+}
+
+void ServantAccess::expireCameraLeases(CameraServant& servant) noexcept {
+    servant.state_->expireRemoteLeases();
 }
 
 } // namespace detail

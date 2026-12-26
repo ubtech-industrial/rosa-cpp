@@ -1,157 +1,189 @@
 #include "rosa/hardware/direct/ChassisServant.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
-#include <system_error>
 #include <thread>
 #include <utility>
 
-#include "rosa/detail/RemoteStateSource.h"
+#include "rosa/hardware/detail/StatePublisher.h"
+#include "rosa/hardware/direct/Common.h"
 #include "rosa/hardware/direct/detail/ChassisWire.h"
-#include "rosa/hardware/direct/detail/LatestSample.h"
 #include "rosa/hardware/direct/detail/OrderedPublisher.h"
 #include "rosa/hardware/direct/detail/ServantPort.h"
 
 namespace rosa::hardware::direct {
 namespace {
-using ::rosa::direct::Lease;
-using ::rosa::direct::Loan;
-using ::rosa::direct::Reader;
-using TransportFailure = Failure<TransportError>;
-using Issue = ::rosa::Issue<TransportError>;
+using ::rosa::hardware::direct::Loan;
+using ::rosa::hardware::direct::Reader;
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
 
 tl::unexpected<TransportFailure> failure(TransportError error) {
     return tl::make_unexpected(TransportFailure(error));
 }
+
 template <class Result, class Reason>
 tl::unexpected<typename Result::error_type> reject(Reason reason) {
     return tl::make_unexpected(typename Result::error_type(reason));
 }
 
-// Runs an apply hook; the publications it causes wait for the end of the call.
 template <class Call>
 auto hook(detail::OrderedPublisher& publisher, Call call) {
     detail::OrderedPublisher::Hold hold(publisher);
     return call();
 }
 
-WallTimestamp wallClock() noexcept {
-    return std::chrono::time_point_cast<WallTimestamp::duration>(std::chrono::system_clock::now());
+bool isZero(const ::rosa::spatial::direct::Twist2& velocity) noexcept {
+    return velocity.linearXMeterPerSec == 0.0 && velocity.linearYMeterPerSec == 0.0 &&
+           velocity.angularZRadPerSec == 0.0;
 }
-
-bool withinLimit(double value, double limit) noexcept {
-    return std::isfinite(value) && std::fabs(value) <= limit;
-}
-
-// Shared by the servant and its thread, which may outlive it by the end of
-// one expiry when it ends up releasing the servant itself.
-struct Watchdog {
-    std::mutex mutex;
-    std::condition_variable changed;
-    // Bumped whenever the deadline is set or cleared, so an expiry knows it is still the latest.
-    uint64_t generation{0};
-    tl::optional<std::chrono::steady_clock::time_point> deadline;
-    bool stopping{false};
-};
 } // namespace
 
 struct ChassisServant::State {
-    explicit State(Description described) : description(std::move(described)), mode(description.initialMode) {
-        statusView.onSessionSubscribers([this](size_t count, uint64_t token) {
-            if (count == 0)
-                return;
-            detail::OrderedPublisher::FlushOnExit flush(publisher);
-            std::lock_guard<std::mutex> lock(stateMutex);
-            publisher.enqueue([this, value = status(), token] {
-                statusView.publish(::rosa::StateSnapshot<ChassisStatus, Issue>::current(value), token);
-            });
-        });
-    }
-    ~State() {
-        {
-            std::lock_guard<std::mutex> lock(watchdog->mutex);
-            watchdog->stopping = true;
-        }
-        watchdog->changed.notify_all();
-        if (watchdogThread.joinable()) {
-            // The thread released the servant's last reference itself and
-            // exits on its own once this returns.
-            if (watchdogThread.get_id() == std::this_thread::get_id())
-                watchdogThread.detach();
-            else
-                watchdogThread.join();
-        }
+    State(Description described, ChassisServant& ownerRef)
+        : description(std::move(described)),
+          owner(ownerRef),
+          odometryFrameInline(makeInlineString<kMaxTextLength>(description.descriptor.odometryFrameId)),
+          baseFrameInline(makeInlineString<kMaxTextLength>(description.descriptor.baseFrameId)),
+          driveMode(description.initialDriveMode) {
+        statusView.publish(::rosa::StateSnapshot<ChassisStatus, TransportError>::current(status()));
+        watchdogThread = std::thread([this] { watchdogLoop(); });
     }
 
-    // The callers below hold stateMutex.
-    ChassisStatus status() const {
+    ~State() {
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex);
+            stopping = true;
+            watchdogArmed = false;
+        }
+        watchdogCv.notify_all();
+        if (watchdogThread.joinable())
+            watchdogThread.join();
+    }
+
+    ChassisState computeState() const noexcept {
+        if (faultActive)
+            return ChassisState::kFaulted;
+        if (safetyStopActive)
+            return ChassisState::kSafetyStopActive;
+        if (driveActive || (driveMode == ChassisDriveMode::kFreeDrive && moving))
+            return ChassisState::kActive;
+        return ChassisState::kStandby;
+    }
+
+    ChassisStatus status() const noexcept {
         ChassisStatus value;
-        value.timestamp = wallClock();
-        value.mode = mode;
+        value.sampledAt = uptimeNow();
+        value.state = computeState();
+        value.driveMode = driveMode;
         value.moving = moving;
-        value.estop = mode == ChassisMode::kEStopped;
-        value.fault = fault;
         return value;
     }
-    // Queue the current value for local views, then remote readers when a
-    // host is attached; flushed once the caller holds no lock.
+
     void publishStatus() {
-        publisher.enqueue([this, value = status(), written = odometryWritten.load()] {
-            statusView.publish(::rosa::StateSnapshot<ChassisStatus, Issue>::current(value), statusView.session());
+        publisher.enqueue([this, value = status()] {
+            statusView.publish(::rosa::StateSnapshot<ChassisStatus, TransportError>::current(value));
             if (auto attached = std::atomic_load(&port))
-                (void)attached->writeStatus(value, written);
+                (void)attached->writeStatus(value);
         });
     }
-    void setMode(ChassisMode next) {
-        if (mode == next)
-            return;
-        mode = next;
-        publishStatus();
+
+    void armWatchdog(std::chrono::nanoseconds timeout) {
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex);
+            ++watchdogGeneration;
+            const auto now = std::chrono::steady_clock::now();
+            watchdogDeadline = now + std::min(timeout, std::chrono::steady_clock::time_point::max() - now);
+            watchdogArmed = true;
+        }
+        watchdogCv.notify_all();
     }
-    // Returns the generation that identifies this arming.
-    uint64_t arm(std::chrono::nanoseconds timeout) {
-        std::lock_guard<std::mutex> lock(watchdog->mutex);
-        watchdog->deadline = std::chrono::steady_clock::now() + timeout;
-        const uint64_t generation = ++watchdog->generation;
-        watchdog->changed.notify_all();
-        return generation;
+
+    void disarmWatchdog() {
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex);
+            ++watchdogGeneration;
+            watchdogArmed = false;
+        }
+        watchdogCv.notify_all();
     }
-    void disarm() {
-        std::lock_guard<std::mutex> lock(watchdog->mutex);
-        if (!watchdog->deadline)
-            return;
-        watchdog->deadline.reset();
-        ++watchdog->generation;
-        watchdog->changed.notify_all();
-    }
-    // Whether the arming of generation expired and nothing re-armed or cleared it since.
-    bool expired(uint64_t generation) {
-        std::lock_guard<std::mutex> lock(watchdog->mutex);
-        return watchdog->generation == generation;
+
+    void watchdogLoop() {
+        std::unique_lock<std::mutex> lock(watchdogMutex);
+        while (!stopping) {
+            if (!watchdogArmed) {
+                watchdogCv.wait(lock, [this] { return stopping || watchdogArmed; });
+                continue;
+            }
+            const uint64_t gen = watchdogGeneration;
+            const auto deadline = watchdogDeadline;
+            if (watchdogCv.wait_until(
+                    lock, deadline, [this, gen] { return stopping || !watchdogArmed || watchdogGeneration != gen; })) {
+                continue;
+            }
+            // Expired!
+            watchdogArmed = false;
+            lock.unlock();
+            {
+                detail::OrderedPublisher::FlushOnExit flush(publisher);
+                std::lock_guard<std::mutex> apply(applyMutex);
+                bool stillExpired = false;
+                {
+                    std::lock_guard<std::mutex> wlock(watchdogMutex);
+                    stillExpired = !stopping && !watchdogArmed && watchdogGeneration == gen;
+                }
+                if (stillExpired) {
+                    bool shouldStop = false;
+                    {
+                        std::lock_guard<std::mutex> slock(stateMutex);
+                        if (!faultActive && !safetyStopActive && driveMode == ChassisDriveMode::kPowered &&
+                            driveActive) {
+                            shouldStop = true;
+                        }
+                    }
+                    if (shouldStop) {
+                        (void)hook(publisher, [&] { return owner.applyStopControlled(); });
+                        std::lock_guard<std::mutex> slock(stateMutex);
+                        driveActive = false;
+                        publishStatus();
+                    }
+                }
+            }
+            lock.lock();
+        }
     }
 
     const Description description;
-    // Serializes the calls that reach the apply hooks.
+    ChassisServant& owner;
+    const FrameId odometryFrameInline;
+    const FrameId baseFrameInline;
     std::mutex applyMutex;
-    // Guards the state below and orders its publication; never held across a
-    // hook or while publishing.
     std::mutex stateMutex;
     detail::OrderedPublisher publisher;
-    ChassisMode mode;
+    ChassisDriveMode driveMode{ChassisDriveMode::kPowered};
     bool moving{false};
-    bool fault{false};
-    // Whether the attached port's stream holds an estimate, read without the lock.
-    std::atomic<bool> odometryWritten{false};
-    ::rosa::detail::RemoteStateSource<ChassisStatus, Issue> statusView;
+    bool safetyStopActive{false};
+    bool driveInterrupted{false};
+    std::chrono::nanoseconds driveTimeout{};
+    bool faultActive{false};
+    bool driveActive{false};
+    ::rosa::hardware::detail::StatePublisher<ChassisStatus, TransportError> statusView;
     std::shared_ptr<detail::ChassisServantPort> port;
-    std::shared_ptr<Watchdog> watchdog{std::make_shared<Watchdog>()};
-    // Started by the first drive; guarded by applyMutex.
+
+    std::mutex watchdogMutex;
+    std::condition_variable watchdogCv;
+    bool stopping{false};
+    bool watchdogArmed{false};
+    uint64_t watchdogGeneration{0};
+    std::chrono::steady_clock::time_point watchdogDeadline{};
     std::thread watchdogThread;
 };
 
-ChassisServant::ChassisServant(Description description) : state_(std::make_unique<State>(std::move(description))) {
+ChassisServant::ChassisServant(Description description)
+    : state_(std::make_unique<State>(std::move(description), *this)) {
 }
 
 ChassisServant::~ChassisServant() = default;
@@ -160,271 +192,253 @@ const ChassisServant::Description& ChassisServant::description() const noexcept 
     return state_->description;
 }
 
-tl::expected<ChassisDeviceInfo, Chassis::FailureType> ChassisServant::getDeviceInfo() {
-    return state_->description.info;
+tl::expected<ChassisDescriptor, Chassis::FailureType> ChassisServant::queryDescriptor() const {
+    return state_->description.descriptor;
 }
 
-DriveResult ChassisServant::drive(const ChassisVelocity& velocity,
-                                  tl::optional<std::chrono::nanoseconds> watchdogTimeout) {
+tl::optional<std::chrono::nanoseconds> ChassisServant::currentDriveTimeout() const {
+    std::lock_guard<std::mutex> lock(state_->stateMutex);
+    if (state_->driveInterrupted)
+        return tl::nullopt;
+    return state_->driveTimeout;
+}
+
+ChassisResult ChassisServant::drive(const ::rosa::spatial::direct::Twist2& velocity,
+                                    tl::optional<std::chrono::nanoseconds> watchdogTimeout) {
+    if (!::rosa::spatial::direct::finite(velocity))
+        return reject<ChassisResult>(ChassisError::kInvalidParameters);
+    const auto& desc = state_->description.descriptor;
+    const std::chrono::nanoseconds effectiveTimeout = watchdogTimeout ? *watchdogTimeout : desc.defaultWatchdogTimeout;
+    if (effectiveTimeout <= std::chrono::nanoseconds::zero())
+        return reject<ChassisResult>(ChassisError::kInvalidParameters);
+    if (desc.kinematics == DriveKinematics::kDifferential && velocity.linearYMeterPerSec != 0.0)
+        return reject<ChassisResult>(ChassisError::kNonHolonomicConstraintViolation);
+    if (std::abs(velocity.linearXMeterPerSec) > desc.maxLinearXMeterPerSec ||
+        std::abs(velocity.linearYMeterPerSec) > desc.maxLinearYMeterPerSec ||
+        std::abs(velocity.angularZRadPerSec) > desc.maxAngularZRadPerSec) {
+        return reject<ChassisResult>(ChassisError::kParameterOutOfRange);
+    }
+
     auto& state = *state_;
-    std::weak_ptr<ChassisServant> self = weak_from_this();
-    if (self.expired())
-        return reject<DriveResult>(TransportError::kFailedPrecondition);
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> apply(state.applyMutex);
     {
         std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode == ChassisMode::kEStopped)
-            return reject<DriveResult>(DriveError::kEStopped);
-        if (state.fault)
-            return reject<DriveResult>(DriveError::kFaulted);
+        if (state.faultActive)
+            return reject<ChassisResult>(ChassisError::kHardwareFault);
+        if (state.safetyStopActive)
+            return reject<ChassisResult>(ChassisError::kSafetyStopActive);
+        if (state.driveMode != ChassisDriveMode::kPowered)
+            return reject<ChassisResult>(ChassisError::kInvalidDriveMode);
+        state.driveInterrupted = false;
+        state.driveTimeout = effectiveTimeout;
     }
-    const auto& info = state.description.info;
-    if (!holonomic(info.kinematicType) && velocity.linearY != 0)
-        return reject<DriveResult>(DriveError::kNonHolonomicConstraintViolation);
-    if (!withinLimit(velocity.linearX, info.maxLinearSpeedX) || !withinLimit(velocity.linearY, info.maxLinearSpeedY) ||
-        !withinLimit(velocity.angularZ, info.maxAngularSpeedZ))
-        return reject<DriveResult>(DriveError::kVelocityOutOfLimit);
-    // Last, as documented: the device's state and limits come before the argument.
-    if (watchdogTimeout && watchdogTimeout->count() <= 0)
-        return reject<DriveResult>(TransportError::kInvalidArgument);
-    const auto timeout = watchdogTimeout.value_or(state.description.defaultWatchdogTimeout);
-    if (!state.watchdogThread.joinable()) {
-        try {
-            state.watchdogThread = std::thread([watchdog = state.watchdog, self] {
-                std::unique_lock<std::mutex> lock(watchdog->mutex);
-                while (!watchdog->stopping) {
-                    if (!watchdog->deadline) {
-                        watchdog->changed.wait(lock);
-                        continue;
-                    }
-                    const auto deadline = *watchdog->deadline;
-                    const uint64_t generation = watchdog->generation;
-                    if (watchdog->changed.wait_until(
-                            lock, deadline, [&] { return watchdog->stopping || watchdog->generation != generation; }))
-                        continue;
-                    lock.unlock();
-                    if (auto servant = self.lock())
-                        servant->expire(generation);
-                    lock.lock();
-                }
-            });
-        } catch (const std::system_error&) {
-            return reject<DriveResult>(TransportError::kResourceExhausted);
+    auto result = hook(state.publisher, [&] { return applyDrive(velocity); });
+    if (!result)
+        return reject<ChassisResult>(result.error());
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        if (state.faultActive)
+            return reject<ChassisResult>(ChassisError::kHardwareFault);
+        if (state.safetyStopActive || state.driveInterrupted)
+            return reject<ChassisResult>(ChassisError::kSafetyStopActive);
+        const bool nextActive = !isZero(velocity);
+        const bool changed = (state.driveActive != nextActive);
+        state.driveActive = nextActive;
+        if (nextActive)
+            state.armWatchdog(effectiveTimeout);
+        else
+            state.disarmWatchdog();
+        if (changed)
+            state.publishStatus();
+    }
+    return {};
+}
+
+ChassisResult ChassisServant::stopControlled() {
+    auto& state = *state_;
+    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
+    std::lock_guard<std::mutex> apply(state.applyMutex);
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        // SafetyStopActive takes precedence over drive mode: always succeeds
+        // idempotently without changing drive enablement or parking brakes.
+        if (state.safetyStopActive) {
+            state.disarmWatchdog();
+            state.driveActive = false;
+            return {};
+        }
+        if (state.faultActive)
+            return reject<ChassisResult>(ChassisError::kHardwareFault);
+        if (state.driveMode == ChassisDriveMode::kParked) {
+            state.disarmWatchdog();
+            state.driveActive = false;
+            return {};
+        }
+        if (state.driveMode == ChassisDriveMode::kFreeDrive)
+            return reject<ChassisResult>(ChassisError::kInvalidDriveMode);
+    }
+    state.disarmWatchdog();
+    auto result = hook(state.publisher, [&] { return applyStopControlled(); });
+    if (!result)
+        return reject<ChassisResult>(result.error());
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        if (state.driveActive) {
+            state.driveActive = false;
+            state.publishStatus();
         }
     }
-    auto result = hook(state.publisher, [&] { return applyDrive(velocity, timeout); });
-    if (!result)
-        return reject<DriveResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    // A fault or emergency stop reported from inside the hook wins over its success.
-    if (state.mode == ChassisMode::kEStopped)
-        return reject<DriveResult>(DriveError::kEStopped);
-    if (state.fault)
-        return reject<DriveResult>(DriveError::kFaulted);
-    state.arm(timeout);
-    state.setMode(ChassisMode::kAutonomous);
     return {};
 }
 
-void ChassisServant::expire(uint64_t generation) {
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        // A drive, stop or mode change since then settled it.
-        if (!state.expired(generation) || state.mode != ChassisMode::kAutonomous)
-            return;
-        state.disarm();
-    }
-    hook(state.publisher, [&] { applyStop(); });
-}
+ChassisResult ChassisServant::setDriveMode(ChassisDriveMode mode) {
+    if (!detail::knownEnumerator(mode))
+        return reject<ChassisResult>(ChassisError::kInvalidParameters);
+    const auto& caps = state_->description.descriptor.supportedCapabilities;
+    if (mode == ChassisDriveMode::kFreeDrive && caps.count(ChassisCapability::kFreeDrive) == 0)
+        return reject<ChassisResult>(ChassisError::kUnsupportedCapability);
+    if (mode == ChassisDriveMode::kParked && caps.count(ChassisCapability::kParkingBrake) == 0)
+        return reject<ChassisResult>(ChassisError::kUnsupportedCapability);
 
-tl::expected<void, Chassis::FailureType> ChassisServant::stop() {
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> apply(state.applyMutex);
     {
         std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode == ChassisMode::kParked || state.mode == ChassisMode::kEStopped)
-            return {};
-        state.disarm();
-    }
-    hook(state.publisher, [&] { applyStop(); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (state.mode == ChassisMode::kFreeDrive)
-        state.setMode(ChassisMode::kAutonomous);
-    return {};
-}
-
-FreeDriveResult ChassisServant::enterFreeDrive() {
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode == ChassisMode::kEStopped)
-            return reject<FreeDriveResult>(FreeDriveError::kEStopped);
-        if (state.fault)
-            return reject<FreeDriveResult>(FreeDriveError::kFaulted);
-        if (state.mode == ChassisMode::kFreeDrive)
-            return {};
-        state.disarm();
-    }
-    auto result = hook(state.publisher, [&] { return applyEnterFreeDrive(); });
-    if (!result)
-        return reject<FreeDriveResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (state.mode == ChassisMode::kEStopped)
-        return reject<FreeDriveResult>(FreeDriveError::kEStopped);
-    state.setMode(ChassisMode::kFreeDrive);
-    return {};
-}
-
-ParkResult ChassisServant::park() {
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode == ChassisMode::kParked || state.mode == ChassisMode::kEStopped)
+        if (state.faultActive)
+            return reject<ChassisResult>(ChassisError::kHardwareFault);
+        if (state.safetyStopActive)
+            return reject<ChassisResult>(ChassisError::kSafetyStopActive);
+        if (state.driveMode == mode)
             return {};
         if (state.moving)
-            return reject<ParkResult>(ParkError::kMoving);
-        state.disarm();
+            return reject<ChassisResult>(ChassisError::kChassisMoving);
     }
-    auto result = hook(state.publisher, [&] { return applyPark(); });
+    state.disarmWatchdog();
+    auto result = hook(state.publisher, [&] { return applyDriveMode(mode); });
     if (!result)
-        return reject<ParkResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    // An emergency stop from inside the hook stays.
-    if (state.mode != ChassisMode::kEStopped)
-        state.setMode(ChassisMode::kParked);
+        return reject<ChassisResult>(result.error());
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        state.driveMode = mode;
+        state.driveActive = false;
+        state.publishStatus();
+    }
     return {};
 }
 
-tl::expected<void, Chassis::FailureType> ChassisServant::estop() {
+ChassisResult ChassisServant::resetOdometry(const tl::optional<::rosa::spatial::direct::Pose2>& newPose) {
+    if (newPose && !::rosa::spatial::direct::finite(*newPose))
+        return reject<ChassisResult>(ChassisError::kInvalidParameters);
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> apply(state.applyMutex);
     {
         std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode == ChassisMode::kEStopped)
-            return {};
-        state.disarm();
+        if (state.faultActive)
+            return reject<ChassisResult>(ChassisError::kHardwareFault);
+        if (state.moving)
+            return reject<ChassisResult>(ChassisError::kChassisMoving);
     }
-    hook(state.publisher, [&] { applyEstop(); });
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.setMode(ChassisMode::kEStopped);
-    return {};
-}
-
-ResetEstopResult ChassisServant::resetEstop() {
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
-    {
-        std::lock_guard<std::mutex> lock(state.stateMutex);
-        if (state.mode != ChassisMode::kEStopped)
-            return {};
-    }
-    auto result = hook(state.publisher, [&] { return applyResetEstop(); });
-    if (!result)
-        return reject<ResetEstopResult>(result.error());
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.setMode(ChassisMode::kParked);
-    return {};
-}
-
-ResetOdometryResult ChassisServant::resetOdometry(const tl::optional<::rosa::geometry::direct::Pose>& newPose) {
-    if (newPose) {
-        const auto& q = newPose->orientation;
-        if (!::rosa::geometry::direct::finite(*newPose) || (q.x == 0 && q.y == 0 && q.z == 0 && q.w == 0))
-            return reject<ResetOdometryResult>(TransportError::kInvalidArgument);
-    }
-    auto& state = *state_;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> apply(state.applyMutex);
     auto result = hook(state.publisher, [&] { return applyResetOdometry(newPose); });
     if (!result)
-        return reject<ResetOdometryResult>(result.error());
+        return reject<ChassisResult>(result.error());
     return {};
 }
 
-tl::expected<ChassisStatusView, Chassis::FailureType> ChassisServant::observeStatus() {
+tl::expected<ChassisStatusView, Chassis::FailureType> ChassisServant::observeStatus() const {
     return state_->statusView.view();
 }
 
-tl::expected<Reader<Odometry>, Chassis::FailureType> ChassisServant::observeOdometry() {
+tl::expected<Reader<Odometry>, Chassis::FailureType> ChassisServant::observeOdometry() const {
     auto port = std::atomic_load(&state_->port);
     if (!port)
-        return failure(TransportError::kUnavailable);
+        return failure(TransportError::kDisconnected);
     return port->openOdometry();
-}
-
-tl::expected<Lease<Odometry>, Chassis::FailureType> ChassisServant::getLatestOdometry() {
-    auto port = std::atomic_load(&state_->port);
-    if (!port)
-        return failure(TransportError::kUnavailable);
-    if (!state_->odometryWritten.load(std::memory_order_acquire))
-        return Lease<Odometry>{};
-    return detail::readLatest<Odometry>(port->openOdometry(), detail::kLatestSampleTimeout);
 }
 
 tl::expected<Loan<Odometry>, Chassis::FailureType> ChassisServant::loanOdometry() {
     auto port = std::atomic_load(&state_->port);
     if (!port)
-        return failure(TransportError::kUnavailable);
+        return failure(TransportError::kDisconnected);
     return port->loanOdometry();
 }
 
 tl::expected<void, Chassis::FailureType> ChassisServant::writeOdometry(Loan<Odometry>&& odometry) {
-    // Consumed on every outcome.
     Loan<Odometry> consumed(std::move(odometry));
-    auto& state = *state_;
-    auto port = std::atomic_load(&state.port);
+    auto port = std::atomic_load(&state_->port);
     if (!port)
-        return failure(TransportError::kUnavailable);
-    auto written = port->writeOdometry(std::move(consumed));
-    if (!written || state.odometryWritten.load(std::memory_order_acquire))
-        return written;
-    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
-    std::lock_guard<std::mutex> lock(state.stateMutex);
-    // Only the attached port's stream holds it.
-    if (std::atomic_load(&state.port) == port && !state.odometryWritten.exchange(true, std::memory_order_acq_rel))
-        state.publishStatus();
-    return written;
+        return failure(TransportError::kDisconnected);
+    if (!consumed)
+        return failure(TransportError::kProtocol);
+    if (consumed->frameId.empty())
+        consumed->frameId = state_->odometryFrameInline;
+    if (consumed->childFrameId.empty())
+        consumed->childFrameId = state_->baseFrameInline;
+    if (consumed->sampledAt == Uptime{})
+        consumed->sampledAt = uptimeNow();
+    if (!consumed->valid())
+        return failure(TransportError::kProtocol);
+    return port->writeOdometry(std::move(consumed));
 }
 
-tl::expected<void, Chassis::FailureType> ChassisServant::writeMotion(bool moving) {
+tl::expected<void, Chassis::FailureType> ChassisServant::writeMoving(bool moving) {
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (state.moving != moving) {
-        state.moving = moving;
-        state.publishStatus();
-    }
+    if (state.moving == moving)
+        return {};
+    state.moving = moving;
+    state.publishStatus();
     return {};
 }
 
-tl::expected<void, Chassis::FailureType> ChassisServant::writeFault(bool fault) {
+tl::expected<void, Chassis::FailureType> ChassisServant::writeSafetyStop(bool active) {
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> lock(state.stateMutex);
-    if (state.fault != fault) {
-        state.fault = fault;
-        state.publishStatus();
+    if (state.safetyStopActive == active)
+        return {};
+    state.safetyStopActive = active;
+    if (active) {
+        state.driveInterrupted = true;
+        state.driveActive = false;
+        state.disarmWatchdog();
     }
+    state.publishStatus();
     return {};
 }
 
-tl::expected<void, Chassis::FailureType> ChassisServant::writeEstop() {
+tl::expected<void, Chassis::FailureType> ChassisServant::writeFault(bool active) {
     auto& state = *state_;
     detail::OrderedPublisher::FlushOnExit flush(state.publisher);
     std::lock_guard<std::mutex> lock(state.stateMutex);
-    state.disarm();
-    state.setMode(ChassisMode::kEStopped);
+    if (state.faultActive == active)
+        return {};
+    state.faultActive = active;
+    if (active) {
+        state.driveActive = false;
+        state.disarmWatchdog();
+    }
+    state.publishStatus();
+    return {};
+}
+
+tl::expected<void, Chassis::FailureType> ChassisServant::writeDriveMode(ChassisDriveMode mode) {
+    if (!detail::knownEnumerator(mode))
+        return failure(TransportError::kProtocol);
+    auto& state = *state_;
+    detail::OrderedPublisher::FlushOnExit flush(state.publisher);
+    std::lock_guard<std::mutex> lock(state.stateMutex);
+    if (state.driveMode == mode)
+        return {};
+    state.driveMode = mode;
+    if (mode != ChassisDriveMode::kPowered) {
+        state.driveActive = false;
+        state.disarmWatchdog();
+    }
+    state.publishStatus();
     return {};
 }
 
@@ -441,9 +455,7 @@ bool ServantAccess::attach(ChassisServant& servant, std::shared_ptr<ChassisServa
     std::shared_ptr<ChassisServantPort> none;
     if (!std::atomic_compare_exchange_strong(&state.port, &none, port))
         return false;
-    state.odometryWritten.store(false, std::memory_order_release);
-    // Queued after any change still waiting, so the port ends on the latest value.
-    state.publisher.enqueue([port, status = state.status()] { (void)port->writeStatus(status, false); });
+    state.publisher.enqueue([port, status = state.status()] { (void)port->writeStatus(status); });
     return true;
 }
 

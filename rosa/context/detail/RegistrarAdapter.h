@@ -55,11 +55,11 @@ class RegistrarAdapter final : public ::rosa::service::ServiceRegistrar {
     RegistrarAdapter(const RegistrarAdapter&) = delete;
     RegistrarAdapter& operator=(const RegistrarAdapter&) = delete;
 
-    ::tl::expected<void, ::rosa::Failure<::rosa::service::RegisterServiceError>> registerService(
+    ::tl::expected<void, ::rosa::ErrorInfo<::rosa::service::RegisterServiceError>> registerService(
         ::rosa::service::ServiceKey key, ::rosa::service::ServiceDescriptor service) override;
-    ::tl::expected<void, ::rosa::Failure<::rosa::service::ServiceStateReportingError>> reportServiceState(
+    ::tl::expected<void, ::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>> reportServiceState(
         ::rosa::service::ServiceKey key, ::rosa::service::ServiceState state) override;
-    ::tl::expected<void, ::rosa::Failure<::rosa::TransportError>> unregisterService(
+    ::tl::expected<void, ::rosa::ErrorInfo<::rosa::remote::TransportError>> unregisterService(
         ::rosa::service::ServiceKey key) override;
 
     // Closes the Registry session if one is open. Idempotent; after it
@@ -76,7 +76,7 @@ class RegistrarAdapter final : public ::rosa::service::ServiceRegistrar {
         ::rosa::service::ServiceState state{::rosa::service::ServiceState::kStarting};
     };
 
-    ::tl::expected<::std::string, ::rosa::Failure<::rosa::TransportError>> ensureSession();
+    ::tl::expected<::std::string, ::rosa::ErrorInfo<::rosa::remote::TransportError>> ensureSession();
     // Starts the heartbeat thread once, the first time a session is opened.
     void startHeartbeatLocked();
     // Drives KeepAlive and, after a lost session, re-opens and re-registers.

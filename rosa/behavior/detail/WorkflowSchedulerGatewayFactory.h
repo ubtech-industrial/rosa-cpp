@@ -1,15 +1,14 @@
-// Hand-maintained gRPC transport ownership until ts2x matches.
+// Context binding powered by rosa::remote (ServiceBinding + Server + SessionPool + RegistryTargetResolver).
 #pragma once
 
-#include <rosa/behavior/detail/BehaviorRemoteRuntime.h>
+#include <rosa/behavior/WorkflowSchedulerBinding.h>
 #include <rosa/behavior/detail/WorkflowSchedulerGatewayProxy.h>
-#include <rosa/behavior/detail/WorkflowSchedulerGrpcServantInvoker.h>
 #include <rosa/context/Context.h>
-#include <rosa/context/detail/GrpcServiceHost.h>
+#include <rosa/context/detail/RemoteGateway.h>
+#include <rosa/context/detail/RemoteServiceHost.h>
 #include <rosa/context/detail/ServiceHosting.h>
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -18,21 +17,18 @@ namespace rosa::detail {
 template <>
 struct ServiceHostFactory<::rosa::behavior::WorkflowScheduler> {
     using Service = ::rosa::behavior::WorkflowScheduler;
-    using Invoker = ::rosa::behavior::detail::WorkflowSchedulerGrpcServantInvoker;
 
     static ::rosa::service::ServiceKey defaultServiceKey() {
         return ::rosa::behavior::workflowSchedulerServiceKey();
     }
 
     static ::std::unique_ptr<HostedService> create(::std::shared_ptr<Service> implementation) {
-        return ::std::make_unique<GrpcServiceHost<Service, Invoker, ::rosa::behavior::detail::RemoteRuntime>>(
-            ::std::move(implementation), "rosa.behavior.grpc.WorkflowScheduler",
-            ::rosa::service::EndpointScope::kBaseSubnet);
+        return ::std::make_unique<RemoteServiceHost<Service>>(
+            ::std::move(implementation), ::rosa::service::EndpointScope::kBaseSubnet,
+            ::std::string(::rosa::behavior::kWorkflowSchedulerGrpcServiceFqn));
     }
 };
 
-// The Workflow runtime owns the implementation; the provider binding
-// publishes that runtime-owned object.
 template <>
 struct ServiceFactory<::rosa::behavior::WorkflowScheduler> {
     static ::tl::expected<ServiceCreation<::rosa::behavior::WorkflowScheduler>, RegisterFailure> create(
@@ -63,7 +59,6 @@ namespace rosa::context::detail {
 template <>
 struct GatewayProxyFactory<::rosa::behavior::WorkflowScheduler> {
     using Service = ::rosa::behavior::WorkflowScheduler;
-    using Proxy = ::rosa::behavior::detail::WorkflowSchedulerGatewayProxy;
 
     static ::rosa::service::ServiceKey defaultServiceKey() {
         return ::rosa::behavior::workflowSchedulerServiceKey();
@@ -74,7 +69,7 @@ struct GatewayProxyFactory<::rosa::behavior::WorkflowScheduler> {
         selector =
             selector.withBinding(::std::string(ServiceTraits<Service>::kContractVersion),
                                  ServiceTraits<Service>::kChannel, ::std::string(ServiceTraits<Service>::kProtocolFqn));
-        return ::std::make_shared<Proxy>(runtime, ::std::move(key), ::std::move(selector));
+        return makeRemoteGatewayClient<Service>(runtime, ::std::move(key), ::std::move(selector));
     }
 };
 

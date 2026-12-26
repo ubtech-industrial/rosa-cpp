@@ -1,211 +1,124 @@
 #include "rosa/hardware/direct/detail/ChassisIceoryx2Host.h"
 
 #include <atomic>
-#include <iox2/iceoryx2.hpp>
-#include <thread>
 #include <utility>
 
-#include "rosa/direct/detail/HandleFactory.h"
-#include "rosa/direct/detail/Iceoryx2Reader.h"
-#include "rosa/direct/detail/Iceoryx2Writer.h"
+#include "rosa/direct/Domain.h"
+#include "rosa/direct/Payload.h"
+#include "rosa/direct/Topic.h"
 #include "rosa/hardware/detail/ChassisGatewayProxy.h"
+#include "rosa/hardware/direct/DirectChannel.h"
 #include "rosa/hardware/direct/detail/ChassisWire.h"
+#include "rosa/hardware/direct/detail/DirectDirectory.h"
+#include "rosa/hardware/direct/detail/DirectRuntime.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Protocol.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Requests.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Streams.h"
 #include "rosa/hardware/direct/detail/ServantPort.h"
-#include "rosa/hardware/direct/detail/WireValues.h"
 
 namespace rosa::hardware::direct::detail {
 namespace {
-using ::rosa::direct::Loan;
-using ::rosa::direct::detail::HandleFactory;
-using ::rosa::direct::detail::Iceoryx2Node;
-using OdometryStream = SampleStream<Odometry, void, Odometry>;
-using InfoStream = StateStream<ChassisDeviceInfoWire>;
+using ::rosa::hardware::direct::Loan;
+using InfoStream = StateStream<ChassisDescriptorWire>;
 using StatusStream = StateStream<ChassisStatusWire>;
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
 
-tl::unexpected<Failure<TransportError>> failure(TransportError error) {
-    return tl::make_unexpected(Failure<TransportError>(error));
+tl::unexpected<TransportFailure> failure(TransportError error) {
+    return tl::make_unexpected(TransportFailure(error));
 }
 
-WallTimestamp wallClock() noexcept {
-    return std::chrono::time_point_cast<WallTimestamp::duration>(std::chrono::system_clock::now());
-}
+class OdometryWriter {
+   public:
+    static tl::expected<std::shared_ptr<OdometryWriter>, TransportFailure> open(const ChassisHostOptions& options) {
+        auto domain = sharedDirectDomain();
+        if (!domain)
+            return tl::make_unexpected(domain.error());
+        const std::string channelName = chassisName(kChassisOdometry);
+        auto channel = parseDirectChannel(channelName);
+        if (!channel)
+            return tl::make_unexpected(channel.error());
+        ::rosa::direct::TopicOptions opts;
+        opts.queueDepth = options.queueDepth;
+        // Retained history-1 so subscribers get the latest snapshot via latestRetained() + live updates.
+        opts.historyDepth = 1;
+        opts.maxSubscribers = options.maxReaders;
+        opts.maxLeasesPerSubscriber = options.maxLeases;
+        opts.maxLoans = options.maxLoans;
+        opts.overflowPolicy = ::rosa::direct::OverflowPolicy::kDropOldest;
+        auto pub = (*domain)->openPublisher<::rosa::direct::Fixed<Odometry>>(*channel, opts);
+        if (!pub)
+            return tl::make_unexpected(mapDirectError(pub.error()));
+        auto reg = DirectDirectory::announce(**domain, channelName);
+        return std::shared_ptr<OdometryWriter>(new OdometryWriter(std::move(*domain), std::move(*pub), std::move(reg)));
+    }
 
-bool validDescription(const ChassisServant::Description& description) {
-    return validInfo(description.info) && description.defaultWatchdogTimeout.count() > 0 &&
-           knownEnumerator(description.initialMode);
-}
+    tl::expected<Loan<Odometry>, TransportFailure> loan() {
+        auto loaned = publisher_.loan();
+        if (!loaned)
+            return tl::make_unexpected(mapDirectError(loaned.error()));
+        return makeFixedLoan<Odometry>(std::move(*loaned), this, [](Odometry& o) { return o.valid(); });
+    }
 
-tl::expected<std::unique_ptr<OdometryStream>, Failure<TransportError>> openOdometry(
-    const std::shared_ptr<Iceoryx2Node>& node, const ChassisHostOptions& options) {
-    const StreamSizing sizing{options.maxReaders, options.queueDepth, options.maxLeases};
-    auto opened = openStatePublisher<Odometry>(*node, chassisName(kChassisOdometry), sizing, options.maxLoans);
-    if (!opened)
-        return tl::make_unexpected(opened.error());
-    auto writer = OdometryStream::Writer::assemble(
-        node, std::move(opened->publisher), std::move(opened->notifier), nullptr,
-        [](OdometryStream::Writer::SampleUninit&, Odometry& odometry) {
-            if (!odometry.valid())
-                return false;
-            if (odometry.timestamp == WallTimestamp{})
-                odometry.timestamp = wallClock();
-            return true;
-        },
-        options.maxLoans);
-    return std::unique_ptr<OdometryStream>(new OdometryStream{std::move(opened->service), std::move(writer), {}});
-}
+    const void* owner() const noexcept {
+        return this;
+    }
 
-// The writers of the chassis, attached to the servant while the host runs.
+    void close() noexcept {
+        directoryReg_.release();
+        publisher_.close();
+    }
+
+   private:
+    OdometryWriter(std::shared_ptr<::rosa::direct::Domain> domain,
+                   ::rosa::direct::Publisher<::rosa::direct::Fixed<Odometry>> publisher,
+                   DirectDirectoryRegistration directoryReg)
+        : domain_(std::move(domain)), publisher_(std::move(publisher)), directoryReg_(std::move(directoryReg)) {
+    }
+
+    std::shared_ptr<::rosa::direct::Domain> domain_;
+    ::rosa::direct::Publisher<::rosa::direct::Fixed<Odometry>> publisher_;
+    DirectDirectoryRegistration directoryReg_;
+};
+
 class ChassisPort final : public ChassisServantPort {
    public:
-    ChassisPort(std::unique_ptr<OdometryStream> odometry, std::shared_ptr<InfoStream> info,
+    ChassisPort(std::shared_ptr<OdometryWriter> odometry, std::shared_ptr<InfoStream> info,
                 std::shared_ptr<StatusStream> status)
         : odometry_(std::move(odometry)), info_(std::move(info)), status_(std::move(status)) {
     }
+
     tl::expected<Loan<Odometry>, FailureType> loanOdometry() override {
-        return odometry_->writer->loan();
+        return odometry_->loan();
     }
     tl::expected<void, FailureType> writeOdometry(Loan<Odometry>&& odometry) override {
-        if (!HandleFactory::ownedBy(odometry, odometry_->writer->owner()))
-            return failure(TransportError::kInvalidArgument);
-        return HandleFactory::write(std::move(odometry));
+        if (!DirectChannelAccess::ownedBy(odometry, odometry_->owner()))
+            return failure(TransportError::kProtocol);
+        return DirectChannelAccess::writeLoan(std::move(odometry));
     }
-    tl::expected<::rosa::direct::Reader<Odometry>, FailureType> openOdometry() override {
+    tl::expected<::rosa::hardware::direct::Reader<Odometry>, FailureType> openOdometry() override {
         return openIceoryx2Odometry();
     }
-    tl::expected<void, FailureType> writeStatus(const ChassisStatus& status, bool odometryWritten) override {
+    tl::expected<void, FailureType> writeStatus(const ChassisStatus& status) override {
         ChassisStatusWire wire;
-        toWire(status, odometryWritten, wire);
+        toWire(status, wire);
         return status_->write(wire);
     }
-    // Readers that joined since the last call get each stream's latest value.
-    void welcome() {
-        info_->welcome();
-        status_->welcome();
-        odometry_->welcome();
-    }
     void close() noexcept {
-        odometry_->writer->close();
+        odometry_->close();
         info_->close();
         status_->close();
     }
 
    private:
-    const std::unique_ptr<OdometryStream> odometry_;
+    const std::shared_ptr<OdometryWriter> odometry_;
     const std::shared_ptr<InfoStream> info_;
     const std::shared_ptr<StatusStream> status_;
 };
-
-void malformed(int32_t& transportError) {
-    transportError = static_cast<int32_t>(TransportError::kInvalidArgument);
-}
 } // namespace
 
 struct ChassisIceoryx2Host::Impl {
     Impl(std::shared_ptr<ChassisServant> hosted, ChassisHostOptions opts) : servant(std::move(hosted)), options(opts) {
-    }
-
-    tl::expected<void, FailureType> open() {
-        auto created =
-            ::iox2::NodeBuilder().signal_handling_mode(::iox2::SignalHandlingMode::Disabled).create<kIceoryx2Ipc>();
-        if (!created.has_value())
-            return failure(TransportError::kUnavailable);
-        auto node = std::make_shared<Iceoryx2Node>(std::move(created.value()));
-        // A crashed predecessor's publishers would otherwise occupy the single slots.
-        ::rosa::direct::detail::cleanupDeadIceoryx2Nodes(*node);
-        const StreamSizing sizing{options.maxReaders, options.queueDepth, options.maxLeases};
-        // The description is static: written once, before any reader can see the chassis.
-        auto info = InfoStream::open(node, chassisName(kChassisInfo), sizing);
-        if (!info)
-            return tl::make_unexpected(info.error());
-        ChassisDeviceInfoWire infoWire;
-        if (!toWire(servant->description().info, infoWire))
-            return failure(TransportError::kInvalidArgument);
-        auto written = (*info)->write(infoWire);
-        if (!written)
-            return written;
-        auto status = StatusStream::open(node, chassisName(kChassisStatus), sizing);
-        if (!status)
-            return tl::make_unexpected(status.error());
-        auto odometry = openOdometry(node, options);
-        if (!odometry)
-            return tl::make_unexpected(odometry.error());
-        port = std::make_shared<ChassisPort>(std::move(*odometry), std::move(*info), std::move(*status));
-
-        auto ready = responder.open(node, chassisName(kChassisRequestsReady), options.maxProxies,
-                                    ::rosa::hardware::kChassisServiceName);
-        if (!ready)
-            return ready;
-        bool opened = open(drive, kChassisDrive) && open(stop, kChassisStop) &&
-                      open(enterFreeDrive, kChassisEnterFreeDrive) && open(park, kChassisPark) &&
-                      open(estop, kChassisEstop) && open(resetEstop, kChassisResetEstop) &&
-                      open(resetOdometry, kChassisResetOdometry);
-        if (!opened)
-            return failure(TransportError::kUnavailable);
-        if (!ServantAccess::attach(*servant, port))
-            return failure(TransportError::kFailedPrecondition);
-        return {};
-    }
-
-    template <class Payload, class Response>
-    bool open(std::unique_ptr<RequestServer<Payload, Response>>& server, RpcMethodDescriptor method) {
-        auto opened = responder.openServer<Payload, Response>(chassisName(method), method.name);
-        if (!opened)
-            return false;
-        server = std::move(*opened);
-        return true;
-    }
-
-    // Detached first, so new servant calls fail with kUnavailable; one already
-    // holding the port fails on the closed writers.
-    void close() noexcept {
-        if (port) {
-            ServantAccess::detach(*servant, *port);
-            port->close();
-            port.reset();
-        }
-        nextReaderCheck = {};
-        drive.reset();
-        stop.reset();
-        enterFreeDrive.reset();
-        park.reset();
-        estop.reset();
-        resetEstop.reset();
-        resetOdometry.reset();
-        responder.close();
-    }
-
-    // Each handler works on a private copy of the request payload.
-    void serve() {
-        ChassisServant& chassis = *servant;
-        while (running.load(std::memory_order_acquire)) {
-            bool handled = responder.drain(*drive, [&](auto& request, Reply& reply) {
-                const DriveRequest copy = request.payload();
-                if (!copy.watchdogTimeoutNs.valid())
-                    return malformed(reply.transportError);
-                tl::optional<std::chrono::nanoseconds> timeout;
-                if (copy.watchdogTimeoutNs)
-                    timeout = std::chrono::nanoseconds(*copy.watchdogTimeoutNs);
-                answer(reply, chassis.drive(copy.velocity, timeout));
-            });
-            handled |= responder.drain(*stop, [&](auto&, Reply& reply) { answer(reply, chassis.stop()); });
-            handled |=
-                responder.drain(*enterFreeDrive, [&](auto&, Reply& reply) { answer(reply, chassis.enterFreeDrive()); });
-            handled |= responder.drain(*park, [&](auto&, Reply& reply) { answer(reply, chassis.park()); });
-            handled |= responder.drain(*estop, [&](auto&, Reply& reply) { answer(reply, chassis.estop()); });
-            handled |= responder.drain(*resetEstop, [&](auto&, Reply& reply) { answer(reply, chassis.resetEstop()); });
-            handled |= responder.drain(*resetOdometry, [&](auto& request, Reply& reply) {
-                const ResetOdometryRequest copy = request.payload();
-                if (!copy.valid())
-                    return malformed(reply.transportError);
-                answer(reply, chassis.resetOdometry(copy.toOptional()));
-            });
-            welcomeReaders();
-            if (!handled)
-                responder.wait();
-        }
     }
 
     template <class Result>
@@ -216,29 +129,81 @@ struct ChassisIceoryx2Host::Impl {
             ::rosa::hardware::direct::detail::fail(reply, result.error());
     }
 
-    // At most once per wait, hand readers that joined the latest values.
-    void welcomeReaders() {
-        const auto now = std::chrono::steady_clock::now();
-        if (now < nextReaderCheck)
-            return;
-        nextReaderCheck = now + Iceoryx2Responder::kWait;
-        port->welcome();
+    tl::expected<void, FailureType> open() {
+        const StreamSizing sizing{options.maxReaders, 2, options.maxLeases};
+        auto info = InfoStream::open(chassisName(kChassisInfo), sizing);
+        if (!info)
+            return tl::make_unexpected(info.error());
+        ChassisDescriptorWire infoWire;
+        if (!toWire(servant->description().descriptor, infoWire))
+            return failure(TransportError::kProtocol);
+        if (auto written = (*info)->write(infoWire); !written)
+            return written;
+        auto status = StatusStream::open(chassisName(kChassisStatus), sizing);
+        if (!status)
+            return tl::make_unexpected(status.error());
+        auto odometry = OdometryWriter::open(options);
+        if (!odometry)
+            return tl::make_unexpected(odometry.error());
+        port = std::make_shared<ChassisPort>(std::move(*odometry), std::move(*info), std::move(*status));
+
+        if (auto ready = responder.open(options.maxProxies, ::rosa::hardware::kChassisServiceName); !ready)
+            return ready;
+
+        ChassisServant* chassis = servant.get();
+        const bool attached =
+            static_cast<bool>(responder.attach<DriveRequest, Reply>(
+                chassisName(kChassisDrive), kChassisDrive.name,
+                [chassis](const DriveRequest& request, Reply& reply) {
+                    const DriveRequest local = request;
+                    if (!local.watchdogTimeoutNs.isValid()) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    tl::optional<std::chrono::nanoseconds> timeout;
+                    if (local.watchdogTimeoutNs.hasValue())
+                        timeout = std::chrono::nanoseconds(local.watchdogTimeoutNs.value());
+                    answer(reply, chassis->drive(local.velocity, timeout));
+                })) &&
+            static_cast<bool>(responder.attach<NoArguments, Reply>(
+                chassisName(kChassisStopControlled), kChassisStopControlled.name,
+                [chassis](const NoArguments&, Reply& reply) { answer(reply, chassis->stopControlled()); })) &&
+            static_cast<bool>(responder.attach<SetDriveModeRequest, Reply>(
+                chassisName(kChassisSetDriveMode), kChassisSetDriveMode.name,
+                [chassis](const SetDriveModeRequest& request, Reply& reply) {
+                    answer(reply, chassis->setDriveMode(request.mode));
+                })) &&
+            static_cast<bool>(responder.attach<ResetOdometryRequest, Reply>(
+                chassisName(kChassisResetOdometry), kChassisResetOdometry.name,
+                [chassis](const ResetOdometryRequest& request, Reply& reply) {
+                    const ResetOdometryRequest local = request;
+                    if (!local.isValid()) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    answer(reply, chassis->resetOdometry(local.toOptional()));
+                }));
+        if (!attached)
+            return failure(TransportError::kDisconnected);
+        if (!ServantAccess::attach(*servant, port))
+            return failure(TransportError::kProtocol);
+        return responder.start();
+    }
+
+    void close() noexcept {
+        responder.close();
+        if (port) {
+            ServantAccess::detach(*servant, *port);
+            port->close();
+            port.reset();
+        }
     }
 
     const std::shared_ptr<ChassisServant> servant;
     const ChassisHostOptions options;
     std::shared_ptr<ChassisPort> port;
     Iceoryx2Responder responder;
-    std::unique_ptr<RequestServer<DriveRequest, Reply>> drive;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> stop;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> enterFreeDrive;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> park;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> estop;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> resetEstop;
-    std::unique_ptr<RequestServer<ResetOdometryRequest, Reply>> resetOdometry;
-    std::chrono::steady_clock::time_point nextReaderCheck{};
     std::atomic<bool> running{false};
-    std::thread thread;
 };
 
 ChassisIceoryx2Host::ChassisIceoryx2Host(std::shared_ptr<ChassisServant> servant, ChassisHostOptions options)
@@ -253,36 +218,31 @@ tl::expected<void, ChassisIceoryx2Host::FailureType> ChassisIceoryx2Host::start(
     if (running())
         return {};
     if (!impl_->servant || ServantAccess::attached(*impl_->servant))
-        return failure(TransportError::kFailedPrecondition);
+        return failure(TransportError::kProtocol);
     const auto& options = impl_->options;
-    if (!validDescription(impl_->servant->description()) || options.maxReaders == 0 || options.queueDepth == 0 ||
-        options.maxLeases == 0 || options.maxLoans == 0 || options.maxProxies == 0)
-        return failure(TransportError::kInvalidArgument);
+    if (!validDescriptor(impl_->servant->description().descriptor) || options.maxReaders == 0 ||
+        options.queueDepth == 0 || options.maxLeases == 0 || options.maxLoans == 0 || options.maxProxies == 0)
+        return failure(TransportError::kProtocol);
     auto opened = impl_->open();
     if (!opened) {
         impl_->close();
         return opened;
     }
     impl_->running.store(true, std::memory_order_release);
-    try {
-        impl_->thread = std::thread([impl = impl_.get()] { impl->serve(); });
-    } catch (...) {
-        impl_->running.store(false, std::memory_order_release);
-        impl_->close();
-        return failure(TransportError::kResourceExhausted);
-    }
     return {};
 }
 
 void ChassisIceoryx2Host::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
-    if (impl_->thread.joinable())
-        impl_->thread.join();
     impl_->close();
 }
 
 bool ChassisIceoryx2Host::running() const noexcept {
     return impl_->running.load(std::memory_order_acquire);
+}
+
+std::string_view ChassisIceoryx2Host::servicePrefix() noexcept {
+    return kChassisPrefix;
 }
 
 } // namespace rosa::hardware::direct::detail

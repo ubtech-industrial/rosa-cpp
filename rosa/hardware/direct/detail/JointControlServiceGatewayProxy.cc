@@ -4,7 +4,7 @@
 
 namespace rosa::hardware::direct::detail {
 ::tl::expected<::std::shared_ptr<JointControlService>, ::rosa::context::ServiceGatewayFailure>
-JointControlServiceGatewayProxy::target() {
+JointControlServiceGatewayProxy::target() const {
     {
         ::std::lock_guard<::std::mutex> lock(mutex_);
         if (target_)

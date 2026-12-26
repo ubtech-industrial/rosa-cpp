@@ -142,6 +142,37 @@ class ServiceGateway final {
         return resolveTargets<T>(::std::move(key), ::std::move(proxyFactory), ::std::move(selector), false).get();
     }
 
+    struct ResolvedEndpoint final {
+        ::rosa::service::ServiceKey key;
+        ::rosa::service::Endpoint endpoint;
+    };
+
+    // Resolves matched providers and their selected endpoints using the full
+    // ServiceGateway pipeline (selector compatibility, dedup, identity conflict,
+    // contract version, channel/protocolFqn filtering, and endpoint routing).
+    ::async::task<::tl::expected<::std::vector<ResolvedEndpoint>, ServiceGatewayFailure>> resolveEndpoints(
+        ::rosa::service::ServiceKey key, ServiceSelector selector = {}, bool requireUnique = false) const {
+        return resolveTargets<::rosa::service::Endpoint>(
+                   ::std::move(key),
+                   [](const ::rosa::service::Endpoint& endpoint)
+                       -> ::tl::expected<::std::shared_ptr<::rosa::service::Endpoint>, ServiceGatewayFailure> {
+                       return ::std::make_shared<::rosa::service::Endpoint>(endpoint);
+                   },
+                   ::std::move(selector), requireUnique)
+            .then([](TargetResult<::rosa::service::Endpoint> targets)
+                      -> ::tl::expected<::std::vector<ResolvedEndpoint>, ServiceGatewayFailure> {
+                if (!targets) {
+                    return ::tl::make_unexpected(::std::move(targets.error()));
+                }
+                ::std::vector<ResolvedEndpoint> resolved;
+                resolved.reserve(targets->size());
+                for (auto& handle : *targets) {
+                    resolved.push_back(ResolvedEndpoint{::std::move(handle.key), *handle.proxy});
+                }
+                return resolved;
+            });
+    }
+
     // Control-plane discovery without a typed binding. The current Registry
     // query needs one namespace and one service name, so a selector that does
     // not name both is rejected instead of pretending to browse everything.
@@ -152,8 +183,9 @@ class ServiceGateway final {
     template <typename T>
     using TargetResult = ::tl::expected<::std::vector<ServiceHandle<T>>, ServiceGatewayFailure>;
 
-    using ResolveResult = ::tl::expected<::std::vector<::rosa::service::ServiceDescriptor>,
-                                         ::rosa::Failure<::rosa::service::ResolveError, ::rosa::TransportError>>;
+    using ResolveResult = ::tl::expected<
+        ::std::vector<::rosa::service::ServiceDescriptor>,
+        ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::service::ResolveError, ::rosa::remote::TransportError>>>;
 
     static ::std::vector<::rosa::service::ServiceKey> queryKeys(const ::rosa::service::ServiceKey& key,
                                                                 const ServiceSelector& selector) {
@@ -380,7 +412,8 @@ class ServiceGateway final {
     }
 
     static ServiceGatewayFailure mapResolverFailure(
-        const ::rosa::Failure<::rosa::service::ResolveError, ::rosa::TransportError>& failure);
+        const ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::service::ResolveError, ::rosa::remote::TransportError>>&
+            failure);
 
     ::std::shared_ptr<::rosa::service::ServiceResolver> resolver_;
     ::std::shared_ptr<EndpointRouter> router_;

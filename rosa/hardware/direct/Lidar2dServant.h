@@ -9,7 +9,7 @@
 #include <tl/optional.hpp>
 #include <vector>
 
-#include "rosa/direct/Loan.h"
+#include "rosa/hardware/direct/DirectChannel.h"
 #include "rosa/hardware/direct/Lidar2d.h"
 
 namespace rosa::hardware::direct {
@@ -19,83 +19,49 @@ class Lidar2DServantPort;
 class ServantAccess;
 } // namespace detail
 
-// The device half of Lidar2DSensorService for one scanner, independent of
-// the transport. The base keeps the scanner's state, checks every call
-// against it and the device's limits and publishes the status; a driver
-// derives from it, acts on the device in the apply hooks, reports its
-// rotation and faults, and writes each scan in place through
-// loanScan/writeScan. Users in the driver's process call it as a
-// Lidar2DSensorService; a host (for example
-// detail::Lidar2DSensorServiceIceoryx2Host) serves the same scans and status
-// to other processes. Scans are never copied; the low-rate values are.
-//
-//              start ok
-//   Standby ─────────────► Scanning
-//     ▲  ◄──────────────────  │
-//     │        stop           │ writeFault() (from any state)
-//     └──── stop ──── Faulted ◄┘
-//
-// Everything but the scans works without a host: subscribeScans,
-// getLatestScan, loanScan and writeScan fail with kUnavailable until a host
-// is started on it.
-class Lidar2DSensorServant : public Lidar2DSensorService {
+// The device half of Lidar2DService for one 2D lidar, independent of the
+// transport. Resident scanning is driven by the hardware board; scans are
+// accepted whenever the lidar is not Faulted.
+class Lidar2DServant : public Lidar2DService {
    public:
     struct Description {
-        Lidar2DDeviceInfo info;
-        // The most rays one scan holds.
+        Lidar2DDescriptor descriptor;
+        // Largest number of beams per scan.
         uint32_t maxBeams{};
     };
 
-    ~Lidar2DSensorServant() override;
+    ~Lidar2DServant() override;
 
-    const std::string& sensorId() const noexcept;
+    const std::string& lidarId() const noexcept;
     const Description& description() const noexcept;
 
-    // This scanner only; another id is kNotFound (nullopt for getDeviceInfo).
-    ::tl::expected<std::vector<Lidar2DDeviceInfo>, FailureType> listSensors() final;
-    ::tl::expected<std::vector<std::string>, FailureType> listSensorIds() final;
-    ::tl::expected<::tl::optional<Lidar2DDeviceInfo>, FailureType> getDeviceInfo(std::string_view sensorId) final;
-    ScanControlResult startScanning(std::string_view sensorId) final;
-    ::tl::expected<void, FailureType> stopScanning(std::string_view sensorId) final;
-    ScanFrequencyResult setScanFrequency(std::string_view sensorId, double frequencyHz) final;
-    ::tl::expected<::rosa::direct::Lease<LaserScan>, FailureType> getLatestScan(std::string_view sensorId) final;
-    ::tl::expected<::rosa::direct::Reader<LaserScan>, FailureType> subscribeScans(std::string_view sensorId) final;
-    ::tl::expected<Lidar2DStatusView, FailureType> observeStatus(std::string_view sensorId) final;
+    ::tl::expected<std::vector<Lidar2DDescriptor>, FailureType> listDescriptors() const final;
+    ::tl::expected<::tl::optional<Lidar2DDescriptor>, FailureType> queryDescriptor(
+        std::string_view lidarId) const final;
+    ::tl::expected<::rosa::hardware::direct::Reader<LaserScan>, OpFailureType> observeScans(
+        std::string_view lidarId) const final;
+    ::tl::expected<Lidar2DStatusView, OpFailureType> observeStatus(std::string_view lidarId) const final;
+    Lidar2DResult setScanFrequency(std::string_view lidarId, double frequencyHz) final;
 
    protected:
-    explicit Lidar2DSensorServant(Description description);
+    explicit Lidar2DServant(Description description);
 
-    // A scan of beams rays in transport memory, with as many intensities when
-    // the device measures them, its sensor id set. kOutOfRange when beams is
-    // zero or above maxBeams, kFailedPrecondition while not scanning.
-    ::tl::expected<::rosa::direct::Loan<LaserScan>, FailureType> loanScan(uint32_t beams);
-    // Restores the sensor id and stamps the timestamp when unset.
-    // kInvalidArgument unless the scan is valid(); kFailedPrecondition when
-    // scanning stopped.
-    ::tl::expected<void, FailureType> writeScan(::rosa::direct::Loan<LaserScan>&& scan);
-    // The scanner failed: the state becomes Faulted and no scan is accepted
-    // until stopScanning clears it.
+    // A scan of exactly beams ranges (and as many intensities when kIntensity is
+    // supported) in transport memory. Fails with kProtocol when beams is 0 or
+    // above maxBeams, or while Faulted.
+    ::tl::expected<::rosa::hardware::direct::Loan<LaserScan>, FailureType> loanScan(uint32_t beams);
+    // Restores lidarId, fills frameId if empty, assigns monotonic sequence if 0,
+    // stamps sampledAt if 0, and publishes the scan. Transitions Standby -> Scanning
+    // when frames arrive.
+    ::tl::expected<void, FailureType> writeScan(::rosa::hardware::direct::Loan<LaserScan>&& scan);
+    // Operational state updates.
+    ::tl::expected<void, FailureType> writeState(Lidar2DState state, ::tl::optional<double> currentFrequencyHz);
     ::tl::expected<void, FailureType> writeFault();
-    ::tl::expected<void, FailureType> writeFault(int32_t code, std::string message);
-    // The rotation the device measures. kInvalidArgument for a value that is
-    // negative or not finite.
-    ::tl::expected<void, FailureType> writeRotation(double frequencyHz, ::tl::optional<double> motorRpm);
+    ::tl::expected<void, FailureType> writeScanning(::tl::optional<double> currentFrequencyHz = ::tl::nullopt);
+    ::tl::expected<void, FailureType> writeStandby();
 
-    // The apply hooks act on input the base has checked against the state: in
-    // the caller's thread for a local call, in the host's request thread for a
-    // remote one, never two at once. They may call writeFault and
-    // writeRotation, but not this servant's Lidar2DSensorService methods.
-    // Status changes are published after the call releases its locks, in the
-    // order they happened, so observe callbacks of local views may call the
-    // servant.
-    //
-    // Hooks return complete failures, including optional port diagnostics.
-    // Scans are accepted once start succeeds; loanScan fails until then.
-    virtual ScanControlResult applyStartScanning() = 0;
-    // From Scanning or Faulted. A rejected stop leaves the device Faulted.
-    virtual ::tl::expected<void, FailureType> applyStopScanning() = 0;
-    // A finite frequency within the device's range.
-    virtual ScanFrequencyResult applyScanFrequency(double frequencyHz) = 0;
+    // Called when setScanFrequency passes capability, range and fault checks.
+    virtual ::tl::expected<void, Lidar2DError> applyScanFrequency(double frequencyHz) = 0;
 
    private:
     friend class detail::ServantAccess;

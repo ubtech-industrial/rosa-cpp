@@ -1,5 +1,6 @@
 #include "ChassisDirectAdapter.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -7,109 +8,86 @@
 namespace rosa::hardware::detail {
 namespace {
 
-using ::rosa::hardware::direct::ChassisKinematicType;
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
+using OpFailure = ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::hardware::ChassisError, TransportError>>;
 
 template <typename FailureType>
-::rosa::TransportError transportOf(const FailureType& failure) {
-    if (const auto reason = failure.template getIf<::rosa::TransportError>(); reason) {
-        return reason->get();
-    }
-    return ::rosa::TransportError::kUnknown;
+TransportError transportOf(const FailureType& failure) {
+    if (const auto reason = failure.template getIf<TransportError>(); reason)
+        return *reason;
+    return TransportError::kUnknown;
 }
 
-::rosa::Failure<::rosa::TransportError> mapTransportError(
-    const ::rosa::hardware::direct::Chassis::FailureType& failure) {
-    return ::rosa::Failure<::rosa::TransportError>{transportOf(failure), failure.code(), failure.message()};
+TransportFailure mapTransportError(const ::rosa::hardware::direct::Chassis::FailureType& failure) {
+    return TransportFailure{transportOf(failure), failure.code(), failure.message()};
 }
 
-template <typename DomainError, typename DirectError, typename FailureType>
-::rosa::Failure<DomainError, ::rosa::TransportError> mapError(const FailureType& failure) {
-    if (const auto reason = failure.template getIf<DirectError>(); reason) {
-        return ::rosa::Failure<DomainError, ::rosa::TransportError>{static_cast<DomainError>(reason->get()),
-                                                                    failure.code(), failure.message()};
-    }
-    return ::rosa::Failure<DomainError, ::rosa::TransportError>{transportOf(failure), failure.code(),
-                                                                failure.message()};
+OpFailure mapChassisFailure(const ::rosa::hardware::direct::ChassisOpFailure& failure) {
+    if (const auto reason = failure.getIf<::rosa::hardware::direct::ChassisError>())
+        return OpFailure{static_cast<::rosa::hardware::ChassisError>(*reason), failure.code(), failure.message()};
+    return OpFailure{transportOf(failure), failure.code(), failure.message()};
 }
 
-::rosa::geometry::Pose toDomainPose(const ::rosa::geometry::direct::Pose& pose) {
-    ::rosa::geometry::Pose mapped;
-    mapped.position.x = pose.position.x;
-    mapped.position.y = pose.position.y;
-    mapped.position.z = pose.position.z;
-    mapped.orientation.x = pose.orientation.x;
-    mapped.orientation.y = pose.orientation.y;
-    mapped.orientation.z = pose.orientation.z;
-    mapped.orientation.w = pose.orientation.w;
+::rosa::spatial::Pose3 toDomainPose3(const ::rosa::spatial::direct::Pose3& pose) {
+    ::rosa::spatial::Pose3 mapped;
+    mapped.position = {pose.position.x, pose.position.y, pose.position.z};
+    mapped.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w};
     return mapped;
 }
 
-::rosa::geometry::direct::Pose toDirectPose(const ::rosa::geometry::Pose& pose) {
-    ::rosa::geometry::direct::Pose mapped;
-    mapped.position.x = pose.position.x;
-    mapped.position.y = pose.position.y;
-    mapped.position.z = pose.position.z;
-    mapped.orientation.x = pose.orientation.x;
-    mapped.orientation.y = pose.orientation.y;
-    mapped.orientation.z = pose.orientation.z;
-    mapped.orientation.w = pose.orientation.w;
-    return mapped;
-}
-
-::rosa::geometry::Twist mapTwist(const ::rosa::geometry::direct::Twist& twist) {
-    ::rosa::geometry::Twist mapped;
-    mapped.linear.x = twist.linear.x;
-    mapped.linear.y = twist.linear.y;
-    mapped.linear.z = twist.linear.z;
-    mapped.angular.x = twist.angular.x;
-    mapped.angular.y = twist.angular.y;
-    mapped.angular.z = twist.angular.z;
+::rosa::spatial::Twist3 toDomainTwist3(const ::rosa::spatial::direct::Twist3& twist) {
+    ::rosa::spatial::Twist3 mapped;
+    mapped.linear = {twist.linear.x, twist.linear.y, twist.linear.z};
+    mapped.angular = {twist.angular.x, twist.angular.y, twist.angular.z};
     return mapped;
 }
 
 template <typename DirectCovariance, typename DomainCovariance>
 void mapCovariance(const DirectCovariance& source, DomainCovariance& destination) {
-    if (!source.has_value()) {
+    if (!source.hasValue()) {
         destination.reset();
         return;
     }
-    destination = ::std::vector<double>(source->begin(), source->end());
+    const auto& values = source.value();
+    destination = ::std::vector<double>(values.begin(), values.end());
 }
 
 } // namespace
 
 namespace conversion {
 
-::rosa::hardware::ChassisDeviceInfo mapDeviceInfo(const ::rosa::hardware::direct::ChassisDeviceInfo& info) {
-    ::rosa::hardware::ChassisDeviceInfo mapped;
-    mapped.chassisId = info.chassisId;
-    mapped.kinematicType = static_cast<::rosa::hardware::ChassisKinematicType>(info.kinematicType);
-    mapped.maxLinearSpeedX = info.maxLinearSpeedX;
-    mapped.maxLinearSpeedY = info.maxLinearSpeedY;
-    mapped.maxAngularSpeedZ = info.maxAngularSpeedZ;
-    mapped.wheelBase = info.wheelBase;
-    mapped.trackWidth = info.trackWidth;
+::rosa::hardware::ChassisDescriptor mapDescriptor(const ::rosa::hardware::direct::ChassisDescriptor& info) {
+    ::rosa::hardware::ChassisDescriptor mapped;
+    mapped.kinematics = static_cast<::rosa::hardware::DriveKinematics>(info.kinematics);
+    mapped.baseFrameId = info.baseFrameId;
+    mapped.odometryFrameId = info.odometryFrameId;
+    mapped.maxLinearXMeterPerSec = info.maxLinearXMeterPerSec;
+    mapped.maxLinearYMeterPerSec = info.maxLinearYMeterPerSec;
+    mapped.maxAngularZRadPerSec = info.maxAngularZRadPerSec;
+    mapped.defaultWatchdogTimeout = info.defaultWatchdogTimeout;
+    for (auto cap : info.supportedCapabilities)
+        mapped.supportedCapabilities.insert(static_cast<::rosa::hardware::ChassisCapability>(cap));
     return mapped;
 }
 
 ::rosa::hardware::ChassisStatus mapStatus(const ::rosa::hardware::direct::ChassisStatus& status) {
     ::rosa::hardware::ChassisStatus mapped;
-    mapped.timestamp = status.timestamp;
-    mapped.mode = static_cast<::rosa::hardware::ChassisMode>(status.mode);
+    mapped.sampledAt = ::rosa::Uptime(::std::max<int64_t>(0, status.sampledAt.time_since_epoch().count()));
+    mapped.state = static_cast<::rosa::hardware::ChassisState>(status.state);
+    mapped.driveMode = static_cast<::rosa::hardware::ChassisDriveMode>(status.driveMode);
     mapped.moving = status.moving;
-    mapped.estop = status.estop;
-    mapped.fault = status.fault;
     return mapped;
 }
 
 ::rosa::hardware::Odometry mapOdometry(const ::rosa::hardware::direct::Odometry& odometry) {
     ::rosa::hardware::Odometry mapped;
-    mapped.timestamp = odometry.timestamp;
+    mapped.sampledAt = ::rosa::Uptime(::std::max<int64_t>(0, odometry.sampledAt.time_since_epoch().count()));
     mapped.frameId = ::std::string(odometry.frameId.view());
     mapped.childFrameId = ::std::string(odometry.childFrameId.view());
-    mapped.pose.pose = toDomainPose(odometry.pose.pose);
+    mapped.pose.pose = toDomainPose3(odometry.pose.pose);
     mapCovariance(odometry.pose.covariance, mapped.pose.covariance);
-    mapped.twist.twist = mapTwist(odometry.twist.twist);
+    mapped.twist.twist = toDomainTwist3(odometry.twist.twist);
     mapCovariance(odometry.twist.covariance, mapped.twist.covariance);
     return mapped;
 }
@@ -118,21 +96,18 @@ namespace conversion {
 
 ChassisDirectAdapter::ChassisDirectAdapter(std::shared_ptr<::rosa::hardware::direct::Chassis> servant)
     : servant_(::std::move(servant)) {
-    statusKeepAlive_ = status_.view().observe([](const auto&) {}, [] {});
-    odometryKeepAlive_ = odometry_.view().observe([](const auto&) {}, [] {});
     if (!servant_) {
-        status_.issue(::rosa::Issue<::rosa::TransportError>{::rosa::TransportError::kUnavailable}, status_.session());
-        odometry_.issue(::rosa::Issue<::rosa::TransportError>{::rosa::TransportError::kUnavailable},
-                        odometry_.session());
+        status_.reportFault(TransportFailure{TransportError::kDisconnected});
+        odometry_.reportFault(TransportFailure{TransportError::kDisconnected});
         return;
     }
 
     auto view = servant_->observeStatus();
     if (!view) {
-        status_.issue(::rosa::Issue<::rosa::TransportError>{transportOf(view.error())}, status_.session());
+        status_.reportFault(TransportFailure{transportOf(view.error())});
     } else {
         directStatusView_ = ::std::move(*view);
-        status_subscription_ = directStatusView_.observe(
+        status_subscription_ = directStatusView_.subscribe(
             [this](const DirectStatusSnapshot& snapshot) { publishStatus(snapshot); }, [this] { status_.close(); });
     }
     odometry_thread_ = ::std::thread([this] { odometryLoop(); });
@@ -141,27 +116,26 @@ ChassisDirectAdapter::ChassisDirectAdapter(std::shared_ptr<::rosa::hardware::dir
 ChassisDirectAdapter::~ChassisDirectAdapter() {
     stopping_.store(true, ::std::memory_order_release);
     odometry_wake_.notify_all();
-    if (odometry_thread_.joinable()) {
+    if (odometry_thread_.joinable())
         odometry_thread_.join();
-    }
     status_subscription_ = ::rosa::Subscription{};
     directStatusView_ = {};
     odometry_.close();
+    timedOdometry_.close();
     status_.close();
 }
 
 void ChassisDirectAdapter::publishStatus(const DirectStatusSnapshot& snapshot) {
     if (snapshot.isCurrent()) {
-        status_.publish(StatusSnapshot::current(conversion::mapStatus(snapshot.current())), status_.session());
+        status_.publish(StatusSnapshot::current(conversion::mapStatus(snapshot.current())));
         return;
     }
     if (snapshot.isStale()) {
         status_.publish(
-            StatusSnapshot::stale(conversion::mapStatus(snapshot.staleValue().last()), snapshot.staleValue().issue),
-            status_.session());
+            StatusSnapshot::stale(conversion::mapStatus(snapshot.stale().lastValue()), snapshot.stale().fault()));
         return;
     }
-    status_.publish(StatusSnapshot::unavailable(snapshot.unavailableValue().issue), status_.session());
+    status_.publish(StatusSnapshot::faulted(snapshot.faulted().fault()));
 }
 
 void ChassisDirectAdapter::waitForOdometryRetry() {
@@ -173,21 +147,30 @@ void ChassisDirectAdapter::odometryLoop() {
     while (!stopping_.load(::std::memory_order_acquire)) {
         auto reader = servant_->observeOdometry();
         if (!reader) {
-            odometry_.issue(::rosa::Issue<::rosa::TransportError>{transportOf(reader.error())}, odometry_.session());
+            const TransportFailure fault{transportOf(reader.error())};
+            odometry_.reportFault(fault);
+            timedOdometry_.emitFault(fault);
             waitForOdometryRetry();
             continue;
         }
 
-        // listen() 自带线程；错误只上报一次并按需恢复，因此这里只需等停止信号。
         auto listener = reader->listen(
             [this](::rosa::direct::Lease<::rosa::hardware::direct::Odometry> lease) {
-                odometry_.publish(OdometrySnapshot::current(conversion::mapOdometry(*lease)), odometry_.session());
+                const auto monoNs =
+                    static_cast<uint64_t>(::std::max<int64_t>(0, lease->sampledAt.time_since_epoch().count()));
+                TimedOdometry sample{conversion::mapOdometry(*lease), monoNs};
+                odometry_.publish(OdometrySnapshot::current(sample.value));
+                timedOdometry_.emit(std::move(sample));
             },
-            [this](const ::rosa::Failure<::rosa::TransportError>& failure) {
-                odometry_.issue(::rosa::Issue<::rosa::TransportError>{transportOf(failure)}, odometry_.session());
+            [this](const TransportFailure& failure) {
+                const TransportFailure fault{transportOf(failure)};
+                odometry_.reportFault(fault);
+                timedOdometry_.emitFault(fault);
             });
         if (!listener) {
-            odometry_.issue(::rosa::Issue<::rosa::TransportError>{transportOf(listener.error())}, odometry_.session());
+            const TransportFailure fault{transportOf(listener.error())};
+            odometry_.reportFault(fault);
+            timedOdometry_.emitFault(fault);
             waitForOdometryRetry();
             continue;
         }
@@ -201,142 +184,72 @@ void ChassisDirectAdapter::odometryLoop() {
     }
 }
 
-::async::task<::tl::expected<::rosa::hardware::ChassisDeviceInfo, ::rosa::Failure<::rosa::TransportError>>>
-ChassisDirectAdapter::getDeviceInfo() {
-    using Result = ::tl::expected<::rosa::hardware::ChassisDeviceInfo, ::rosa::Failure<::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(Result(
-            ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>{::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->getDeviceInfo();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(mapTransportError(result.error()))));
-    }
-    return ::async::make_task(Result(conversion::mapDeviceInfo(*result)));
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::DriveError, ::rosa::TransportError>>>
-ChassisDirectAdapter::drive(::rosa::hardware::ChassisVelocity velocity,
-                            ::tl::optional<::std::chrono::duration<int64_t, ::std::nano>> watchdogTimeout) {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::DriveError, ::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(
-            Result(::tl::make_unexpected(::rosa::Failure<::rosa::hardware::DriveError, ::rosa::TransportError>{
-                ::rosa::TransportError::kUnavailable})));
-    }
-    const ::rosa::hardware::direct::ChassisVelocity direct_velocity{velocity.linearX, velocity.linearY,
-                                                                    velocity.angularZ};
-    auto result = servant_->drive(direct_velocity, watchdogTimeout);
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(
-            mapError<::rosa::hardware::DriveError, ::rosa::hardware::direct::DriveError>(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> ChassisDirectAdapter::stop() {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(Result(
-            ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>{::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->stop();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(mapTransportError(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::FreeDriveError, ::rosa::TransportError>>>
-ChassisDirectAdapter::enterFreeDrive() {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::FreeDriveError, ::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(
-            Result(::tl::make_unexpected(::rosa::Failure<::rosa::hardware::FreeDriveError, ::rosa::TransportError>{
-                ::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->enterFreeDrive();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(
-            mapError<::rosa::hardware::FreeDriveError, ::rosa::hardware::direct::FreeDriveError>(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ParkError, ::rosa::TransportError>>>
-ChassisDirectAdapter::park() {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::ParkError, ::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(
-            Result(::tl::make_unexpected(::rosa::Failure<::rosa::hardware::ParkError, ::rosa::TransportError>{
-                ::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->park();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(
-            mapError<::rosa::hardware::ParkError, ::rosa::hardware::direct::ParkError>(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> ChassisDirectAdapter::estop() {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(Result(
-            ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>{::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->estop();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(mapTransportError(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetEstopError, ::rosa::TransportError>>>
-ChassisDirectAdapter::resetEstop() {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetEstopError, ::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(
-            Result(::tl::make_unexpected(::rosa::Failure<::rosa::hardware::ResetEstopError, ::rosa::TransportError>{
-                ::rosa::TransportError::kUnavailable})));
-    }
-    auto result = servant_->resetEstop();
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(
-            mapError<::rosa::hardware::ResetEstopError, ::rosa::hardware::direct::ResetEstopError>(result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetOdometryError, ::rosa::TransportError>>>
-ChassisDirectAdapter::resetOdometry(::tl::optional<::rosa::geometry::Pose> newPose) {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetOdometryError, ::rosa::TransportError>>;
-    if (!servant_) {
-        return ::async::make_task(
-            Result(::tl::make_unexpected(::rosa::Failure<::rosa::hardware::ResetOdometryError, ::rosa::TransportError>{
-                ::rosa::TransportError::kUnavailable})));
-    }
-    ::tl::optional<::rosa::geometry::direct::Pose> mapped;
-    if (newPose) {
-        mapped = toDirectPose(*newPose);
-    }
-    auto result = servant_->resetOdometry(mapped);
-    if (!result) {
-        return ::async::make_task(Result(::tl::make_unexpected(
-            mapError<::rosa::hardware::ResetOdometryError, ::rosa::hardware::direct::ResetOdometryError>(
-                result.error()))));
-    }
-    return ::async::make_task(Result{});
-}
-
-::rosa::StateView<::rosa::hardware::ChassisStatus, ::rosa::Issue<::rosa::TransportError>>
-ChassisDirectAdapter::observeStatus() {
+::rosa::StateView<::rosa::hardware::ChassisStatus, ::rosa::remote::TransportError> ChassisDirectAdapter::status()
+    const {
     return status_.view();
 }
 
-::rosa::StateView<::rosa::hardware::Odometry, ::rosa::Issue<::rosa::TransportError>>
-ChassisDirectAdapter::observeOdometry() {
+::rosa::StateView<::rosa::hardware::Odometry, ::rosa::remote::TransportError> ChassisDirectAdapter::odometry() const {
     return odometry_.view();
+}
+
+::async::task<::tl::expected<::rosa::hardware::ChassisDescriptor, TransportFailure>>
+ChassisDirectAdapter::queryDescriptor() const {
+    using Result = ::tl::expected<::rosa::hardware::ChassisDescriptor, TransportFailure>;
+    if (!servant_)
+        return ::async::make_task(Result(::tl::make_unexpected(TransportFailure{TransportError::kDisconnected})));
+    auto result = servant_->queryDescriptor();
+    if (!result)
+        return ::async::make_task(Result(::tl::make_unexpected(mapTransportError(result.error()))));
+    return ::async::make_task(Result(conversion::mapDescriptor(*result)));
+}
+
+::async::task<::tl::expected<void, OpFailure>> ChassisDirectAdapter::drive(
+    ::rosa::spatial::Twist2 velocity, ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout) {
+    using Result = ::tl::expected<void, OpFailure>;
+    if (!servant_)
+        return ::async::make_task(Result(::tl::make_unexpected(OpFailure{TransportError::kDisconnected})));
+    const ::rosa::spatial::direct::Twist2 directVel{velocity.linearXMeterPerSec, velocity.linearYMeterPerSec,
+                                                    velocity.angularZRadPerSec};
+    auto result = servant_->drive(directVel, watchdogTimeout);
+    if (!result)
+        return ::async::make_task(Result(::tl::make_unexpected(mapChassisFailure(result.error()))));
+    return ::async::make_task(Result{});
+}
+
+::async::task<::tl::expected<void, OpFailure>> ChassisDirectAdapter::stopControlled() {
+    using Result = ::tl::expected<void, OpFailure>;
+    if (!servant_)
+        return ::async::make_task(Result(::tl::make_unexpected(OpFailure{TransportError::kDisconnected})));
+    auto result = servant_->stopControlled();
+    if (!result)
+        return ::async::make_task(Result(::tl::make_unexpected(mapChassisFailure(result.error()))));
+    return ::async::make_task(Result{});
+}
+
+::async::task<::tl::expected<void, OpFailure>> ChassisDirectAdapter::setDriveMode(
+    ::rosa::hardware::ChassisDriveMode mode) {
+    using Result = ::tl::expected<void, OpFailure>;
+    if (!servant_)
+        return ::async::make_task(Result(::tl::make_unexpected(OpFailure{TransportError::kDisconnected})));
+    auto result = servant_->setDriveMode(static_cast<::rosa::hardware::direct::ChassisDriveMode>(mode));
+    if (!result)
+        return ::async::make_task(Result(::tl::make_unexpected(mapChassisFailure(result.error()))));
+    return ::async::make_task(Result{});
+}
+
+::async::task<::tl::expected<void, OpFailure>> ChassisDirectAdapter::resetOdometry(
+    ::tl::optional<::rosa::spatial::Pose2> newPose) {
+    using Result = ::tl::expected<void, OpFailure>;
+    if (!servant_)
+        return ::async::make_task(Result(::tl::make_unexpected(OpFailure{TransportError::kDisconnected})));
+    ::tl::optional<::rosa::spatial::direct::Pose2> mapped;
+    if (newPose)
+        mapped = ::rosa::spatial::direct::Pose2{newPose->position.x, newPose->position.y, newPose->yawRad};
+    auto result = servant_->resetOdometry(mapped);
+    if (!result)
+        return ::async::make_task(Result(::tl::make_unexpected(mapChassisFailure(result.error()))));
+    return ::async::make_task(Result{});
 }
 
 } // namespace rosa::hardware::detail

@@ -14,25 +14,48 @@ namespace {
 } // namespace
 
 Joint::Joint(::std::shared_ptr<JointControlService> service, ::std::string id)
-    : id_(::std::move(id)), group_(checkedService(::std::move(service), id_), id_, {id_}) {
+    : service_(checkedService(::std::move(service), id)),
+      jointId_(::std::move(id)),
+      group_(service_, jointId_, {jointId_}) {
 }
 
+Joint::~Joint() = default;
+
 const ::std::string& Joint::jointId() const noexcept {
-    return id_;
+    return jointId_;
 }
-EnableResult Joint::enable(::tl::optional<::std::chrono::nanoseconds> timeout) {
-    return group_.enable(timeout);
+
+::tl::expected<JointDescriptor, Joint::OpFailureType> Joint::queryDescriptor() const {
+    auto desc = service_->queryJointDescriptor(jointId_);
+    if (!desc) {
+        auto reason = desc.error().getIf<::rosa::remote::TransportError>();
+        return ::tl::make_unexpected(OpFailureType(reason ? *reason : ::rosa::remote::TransportError::kUnknown,
+                                                   desc.error().code(), desc.error().message()));
+    }
+    if (!*desc)
+        return ::tl::make_unexpected(OpFailureType(JointControlError::kJointNotFound));
+    return ::std::move(**desc);
 }
-::tl::expected<void, Failure<TransportError>> Joint::disable(::tl::optional<::std::chrono::nanoseconds> timeout) {
-    return group_.disable(timeout);
+
+JointControlResult Joint::enable(::tl::optional<::std::chrono::nanoseconds> replyTimeout) {
+    return group_.enable(replyTimeout);
 }
-::tl::expected<JointStatusesView, Failure<TransportError>> Joint::observeStatuses() {
-    return group_.observeStatuses();
+
+JointControlResult Joint::disable(::tl::optional<::std::chrono::nanoseconds> replyTimeout) {
+    return group_.disable(replyTimeout);
 }
-::tl::expected<::rosa::direct::Reader<JointStates>, Failure<TransportError>> Joint::observeStates() {
-    return group_.observeStates();
+
+JointControlResult Joint::stopControlled(::tl::optional<::std::chrono::nanoseconds> replyTimeout) {
+    return group_.stopControlled(replyTimeout);
 }
-SetTargetsResult Joint::setTarget(const JointTarget& target) {
-    return group_.setTargets({target});
+
+::tl::expected<::rosa::hardware::direct::Reader<JointStates>, Joint::OpFailureType> Joint::states() const {
+    return group_.states();
 }
+
+JointControlResult Joint::setTarget(const JointTarget& target,
+                                    ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout) {
+    return group_.setTargets({target}, watchdogTimeout);
+}
+
 } // namespace rosa::hardware::direct

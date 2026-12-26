@@ -8,7 +8,6 @@
 #include <condition_variable>
 #include <cstring>
 #include <functional>
-#include <iox2/iceoryx2.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,27 +19,28 @@
 #include <vector>
 
 #include "rosa/StateView.h"
-#include "rosa/detail/RemoteStateSource.h"
 #include "rosa/direct/Lease.h"
-#include "rosa/direct/Listener.h"
-#include "rosa/direct/Reader.h"
-#include "rosa/direct/detail/Iceoryx2Reader.h"
+#include "rosa/hardware/detail/StatePublisher.h"
+#include "rosa/hardware/direct/DirectChannel.h"
+#include "rosa/hardware/direct/detail/DirectDirectory.h"
+#include "rosa/hardware/direct/detail/DirectRuntime.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Requests.h"
 #include "rosa/hardware/direct/detail/LatestSample.h"
 
-// The client half shared by the iceoryx2 direct device proxies (cameras, 2D
-// lidars, IMUs, the chassis): discovery through the hosts' info streams,
-// descriptions cached until a host is found gone, one listening per state
-// shared by its views, the latest sample of a history-1 stream, and request
-// links whose clients open on a method's first call.
+// The client half shared by the direct device proxies (cameras, 2D lidars,
+// IMUs, the chassis): discovery through DirectDirectory, descriptions
+// cached until a host is found gone, one listening per state shared by its
+// views, the latest sample of a history-1 stream, and request links whose
+// clients open on a method's first call.
 namespace rosa::hardware::direct::detail {
 
 template <class Value>
-using Expected = tl::expected<Value, Failure<TransportError>>;
-using StateIssue = ::rosa::Issue<TransportError>;
+using Expected = tl::expected<Value, ::rosa::ErrorInfo<::rosa::remote::TransportError>>;
+using StateError = ::rosa::remote::TransportError;
+using StateFault = ::rosa::ErrorInfo<StateError>;
 
-// The devices of one family whose host is serving: iceoryx2 lists every
-// service, and a device is there while its host writes its info stream.
+// The devices of one family whose host is actively serving: DirectDirectory
+// enumerates active channels with the family prefix and info suffix.
 template <class InfoWire>
 class DeviceDirectory {
    public:
@@ -50,32 +50,17 @@ class DeviceDirectory {
 
     // Sorted, without duplicates.
     Expected<std::vector<std::string>> list() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!node_) {
-            auto created =
-                ::iox2::NodeBuilder().signal_handling_mode(::iox2::SignalHandlingMode::Disabled).create<kIceoryx2Ipc>();
-            if (!created.has_value())
-                return transportFailure(TransportError::kUnavailable);
-            node_ = std::make_unique<::rosa::direct::detail::Iceoryx2Node>(std::move(created.value()));
-        }
-        // A crashed host's writer would otherwise keep counting.
-        (void)::rosa::direct::detail::cleanupDeadIceoryx2NodesThrottled(*node_, std::chrono::seconds(1));
-        std::vector<std::string> names;
-        auto* found = &names;
-        auto listed = ::iox2::Service<kIceoryx2Ipc>::list(node_->config(), [found](auto details) {
-            if (details.static_details.messaging_pattern() == ::iox2::MessagingPattern::PublishSubscribe)
-                found->emplace_back(details.static_details.name());
-            return ::iox2::CallbackProgression::Continue;
-        });
-        if (!listed.has_value())
-            return transportFailure(TransportError::kUnavailable);
+        auto domain = sharedDirectDomain();
+        if (!domain)
+            return tl::make_unexpected(domain.error());
+        auto listed = DirectDirectory::list(**domain, prefix_);
         std::vector<std::string> ids;
-        for (const auto& name : names) {
+        for (const auto& name : listed) {
             if (name.size() <= prefix_.size() + suffix_.size() || name.compare(0, prefix_.size(), prefix_) != 0 ||
                 name.compare(name.size() - suffix_.size(), suffix_.size(), suffix_) != 0)
                 continue;
             auto id = name.substr(prefix_.size(), name.size() - prefix_.size() - suffix_.size());
-            if (id.size() <= maxIdLength_ && written(name))
+            if (id.find('/') == std::string::npos && id.size() <= maxIdLength_)
                 ids.push_back(std::move(id));
         }
         std::sort(ids.begin(), ids.end());
@@ -84,19 +69,9 @@ class DeviceDirectory {
     }
 
    private:
-    bool written(const std::string& name) {
-        auto serviceName = ::iox2::ServiceName::create(name.c_str());
-        if (!serviceName.has_value())
-            return false;
-        auto service = node_->service_builder(serviceName.value()).template publish_subscribe<InfoWire>().open();
-        return service.has_value() && service.value().dynamic_config().number_of_publishers() > 0;
-    }
-
     const std::string prefix_;
     const std::string suffix_;
     const size_t maxIdLength_;
-    std::mutex mutex_;
-    std::unique_ptr<::rosa::direct::detail::Iceoryx2Node> node_;
 };
 
 // The descriptions the devices' hosts publish, each read once into private
@@ -105,7 +80,7 @@ class DeviceDirectory {
 template <class InfoWire, class Info>
 class DeviceInfos {
    public:
-    using Open = std::function<Expected<::rosa::direct::Reader<InfoWire>>(std::string_view device)>;
+    using Open = std::function<Expected<::rosa::hardware::direct::Reader<InfoWire>>(std::string_view device)>;
     // nullopt for a description that is malformed or of another device.
     using Convert = std::function<tl::optional<Info>(const InfoWire& wire, std::string_view device)>;
 
@@ -117,7 +92,7 @@ class DeviceInfos {
     Expected<tl::optional<Info>> read(std::string_view device) {
         auto reader = open_(device);
         if (!reader) {
-            if (transportReason(reader.error()) != TransportError::kUnavailable)
+            if (transportReason(reader.error()) != StateError::kDisconnected)
                 return tl::make_unexpected(reader.error());
             forget(device);
             return tl::optional<Info>{};
@@ -125,15 +100,14 @@ class DeviceInfos {
         return receive(device, *reader, std::chrono::steady_clock::now() + timeout_);
     }
 
-    // Fresh reads of several devices: every reader first, so the hosts hand
-    // over their descriptions in parallel. Devices gone since are left out.
+    // Fresh reads of several devices; devices gone since are left out.
     Expected<std::vector<Info>> list(const std::vector<std::string>& devices) {
-        std::vector<std::pair<std::string, ::rosa::direct::Reader<InfoWire>>> readers;
+        std::vector<std::pair<std::string, ::rosa::hardware::direct::Reader<InfoWire>>> readers;
         for (const auto& device : devices) {
             auto reader = open_(device);
             if (reader)
                 readers.emplace_back(device, std::move(*reader));
-            else if (transportReason(reader.error()) != TransportError::kUnavailable)
+            else if (transportReason(reader.error()) != StateError::kDisconnected)
                 return tl::make_unexpected(reader.error());
         }
         const auto deadline = std::chrono::steady_clock::now() + timeout_;
@@ -148,7 +122,7 @@ class DeviceInfos {
         return infos;
     }
 
-    // The description of a device that must be there: kUnavailable otherwise.
+    // The description of a device that must be there: kDisconnected otherwise.
     Expected<Info> present(std::string_view device) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -160,7 +134,7 @@ class DeviceInfos {
         if (!info)
             return tl::make_unexpected(info.error());
         if (!*info)
-            return transportFailure(TransportError::kUnavailable);
+            return transportFailure(StateError::kDisconnected);
         return std::move(**info);
     }
 
@@ -172,20 +146,27 @@ class DeviceInfos {
     }
 
    private:
-    Expected<tl::optional<Info>> receive(std::string_view device, ::rosa::direct::Reader<InfoWire>& reader,
+    Expected<tl::optional<Info>> receive(std::string_view device, ::rosa::hardware::direct::Reader<InfoWire>& reader,
                                          std::chrono::steady_clock::time_point deadline) {
-        auto shared = reader.read(remainingUntil(deadline));
-        if (!shared) {
-            if (transportReason(shared.error()) != TransportError::kUnavailable)
-                return tl::make_unexpected(shared.error());
-            forget(device);
-            return tl::optional<Info>{};
+        tl::optional<::rosa::direct::Lease<InfoWire>> lease;
+        auto retained = reader.latestRetained();
+        if (retained && *retained) {
+            lease.emplace(std::move(**retained));
+        } else {
+            auto shared = reader.read(remainingUntil(deadline));
+            if (!shared) {
+                if (transportReason(shared.error()) != StateError::kDisconnected)
+                    return tl::make_unexpected(shared.error());
+                forget(device);
+                return tl::optional<Info>{};
+            }
+            lease.emplace(std::move(*shared));
         }
         auto local = std::make_unique<InfoWire>();
-        std::memcpy(static_cast<void*>(local.get()), shared->get(), sizeof(InfoWire));
+        std::memcpy(static_cast<void*>(local.get()), lease->get(), sizeof(InfoWire));
         auto info = convert_(*local, device);
         if (!info)
-            return transportFailure(TransportError::kInvalidArgument);
+            return transportFailure(StateError::kProtocol);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             infos_[std::string(device)] = *info;
@@ -205,28 +186,20 @@ class DeviceInfos {
 // order: the listener is cancelled before what it writes to.
 template <class Wire, class Value>
 struct StateFeed {
-    ::rosa::detail::RemoteStateSource<Value, StateIssue> source;
-    // Keep the remote session active while the feed listens, including before
-    // the first caller observes it and between synchronous snapshot reads.
-    ::rosa::Subscription keepAlive;
+    ::rosa::hardware::detail::StatePublisher<Value, StateError> source;
     // What the owner's mark function took from the latest valid value; -1 until the first.
     std::atomic<int> mark{-1};
-    ::rosa::direct::Reader<Wire> reader;
-    ::rosa::direct::Listener listener;
+    ::rosa::hardware::direct::Reader<Wire> reader;
+    ::rosa::hardware::direct::Listener listener;
 };
 
-// Shared memory is read once into a private copy, which is what is converted
-// and published: a peer rewriting it afterwards cannot slip invalid bytes, such
-// as a flag that is not 0 or 1, past the check. convert returns nullopt for a
-// value that is not valid; mark, when given, runs on each valid one first.
 template <class Wire, class Value, class Convert>
-Expected<std::shared_ptr<StateFeed<Wire, Value>>> openFeed(Expected<::rosa::direct::Reader<Wire>> reader,
+Expected<std::shared_ptr<StateFeed<Wire, Value>>> openFeed(Expected<::rosa::hardware::direct::Reader<Wire>> reader,
                                                            Convert convert,
                                                            std::function<int(const Wire&)> mark = nullptr) {
     if (!reader)
         return tl::make_unexpected(reader.error());
     auto feed = std::make_shared<StateFeed<Wire, Value>>();
-    feed->keepAlive = feed->source.view().observe([](const auto&) {}, [] {});
     feed->reader = std::move(*reader);
     auto* raw = feed.get();
     auto listener = feed->reader.listen(
@@ -235,18 +208,15 @@ Expected<std::shared_ptr<StateFeed<Wire, Value>>> openFeed(Expected<::rosa::dire
             std::memcpy(static_cast<void*>(local.get()), shared.get(), sizeof(Wire));
             auto value = convert(*local);
             if (!value) {
-                raw->source.issue(StateIssue(TransportError::kInvalidArgument), raw->source.session());
+                raw->source.reportFault(StateFault(StateError::kProtocol));
                 return;
             }
             if (mark)
                 raw->mark.store(mark(*local), std::memory_order_release);
-            raw->source.publish(::rosa::StateSnapshot<Value, StateIssue>::current(std::move(*value)),
-                                raw->source.session());
+            raw->source.publish(::rosa::StateSnapshot<Value, StateError>::current(std::move(*value)));
         },
         // Keeps the last value, marked stale with the reason, until the device writes again.
-        [raw](const Failure<TransportError>& failure) {
-            raw->source.issue(StateIssue(transportReason(failure)), raw->source.session());
-        });
+        [raw](const StateFault& failure) { raw->source.reportFault(StateFault(transportReason(failure))); });
     if (!listener)
         return tl::make_unexpected(listener.error());
     feed->listener = std::move(*listener);
@@ -303,10 +273,9 @@ class SharedFeeds {
 
 // The current value of a view, waiting at most timeout for the first one to
 // arrive; the issue's reason while it is stale or unavailable,
-// kDeadlineExceeded when nothing arrived in time.
+// kTimeout when nothing arrived in time.
 template <class Value>
-Expected<Value> currentValue(const ::rosa::StateView<Value, StateIssue>& view, std::chrono::nanoseconds timeout) {
-    // Shared with the callback, so a late one is harmless.
+Expected<Value> currentValue(const ::rosa::StateView<Value, StateError>& view, std::chrono::nanoseconds timeout) {
     struct First {
         std::mutex mutex;
         std::condition_variable arrived;
@@ -314,7 +283,7 @@ Expected<Value> currentValue(const ::rosa::StateView<Value, StateIssue>& view, s
     };
     if (!view.snapshot()) {
         auto first = std::make_shared<First>();
-        auto observation = view.observe(
+        auto observation = view.subscribe(
             [first](const auto&) {
                 {
                     std::lock_guard<std::mutex> lock(first->mutex);
@@ -328,55 +297,45 @@ Expected<Value> currentValue(const ::rosa::StateView<Value, StateIssue>& view, s
     }
     auto snapshot = view.snapshot();
     if (!snapshot)
-        return transportFailure(TransportError::kDeadlineExceeded);
+        return transportFailure(StateError::kTimeout);
     if (snapshot->isCurrent())
         return snapshot->current();
-    const auto& issue = snapshot->isStale() ? snapshot->staleValue().issue : snapshot->unavailableValue().issue;
-    auto reason = issue.template getIf<TransportError>();
-    return transportFailure(reason ? reason->get() : TransportError::kUnavailable);
+    const auto& fault = snapshot->isStale() ? snapshot->stale().fault() : snapshot->faulted().fault();
+    auto reason = fault.template getIf<StateError>();
+    return transportFailure(reason ? *reason : StateError::kDisconnected);
 }
 
 // The latest sample of a device whose status feed marks whether it wrote
-// any: an empty Lease without waiting when it did not, otherwise the sample
-// from the stream open() opens. The feed's first value is waited for at most
-// timeout, and so is the sample.
+// any: an empty Lease without waiting when it did not, otherwise the retained
+// sample from the stream open() opens.
 template <class View, class Feed, class Open>
 Expected<::rosa::direct::Lease<View>> latestSample(Feed& feed, std::chrono::nanoseconds timeout, Open open) {
     auto status = currentValue(feed.source.view(), timeout);
     if (!status)
         return tl::make_unexpected(status.error());
     if (feed.mark.load(std::memory_order_acquire) != 1)
-        return ::rosa::direct::Lease<View>{};
+        return DirectChannelAccess::emptyLease<View>();
     return readLatest<View>(open(), timeout);
 }
 
-// What a proxy needs to call one device: callMutex guards the rest and
-// serializes the calls, which share one reply listener. A device link
-// derives from it and adds one client per method.
+// What a proxy needs to call one device: callMutex guards the rest.
 struct RequestLink {
     std::mutex callMutex;
     RequestSession session;
 };
 
-// The request links of a proxy, one per device, each built up as its
-// methods are first called: a proxy takes a place only in the services of
-// the methods it calls. A link whose host is found gone is dropped and
-// rebuilt on next use; onLost hears of it.
+// The request links of a proxy, one per device, each built up as its methods
+// are first called.
 template <class Link>
 class RequestLinks {
    public:
-    // The service name of one of a device's methods, or its readiness event.
     using Name = std::function<std::string(std::string_view device, std::string_view leaf)>;
     using OnLost = std::function<void(std::string_view device)>;
 
-    RequestLinks(Name name, std::string_view readyLeaf, OnLost onLost, std::string_view serviceName = {})
-        : name_(std::move(name)), readyLeaf_(readyLeaf), onLost_(std::move(onLost)), serviceName_(serviceName) {
+    RequestLinks(Name name, OnLost onLost, std::string_view serviceName = {})
+        : name_(std::move(name)), onLost_(std::move(onLost)), serviceName_(serviceName) {
     }
 
-    // Sends a request whose payload is copied in and hands a private copy of
-    // the reply to onReply; timeout is also the request's deadline.
-    // kUnavailable when the host is not there, kResourceExhausted when its
-    // places are taken.
     template <class Payload, class Response, class OnReply>
     auto request(std::string_view device, std::unique_ptr<RequestClient<Payload, Response>> Link::* client,
                  RpcMethodDescriptor method, const Payload& payload, std::chrono::nanoseconds timeout, OnReply onReply)
@@ -385,7 +344,7 @@ class RequestLinks {
         std::lock_guard<std::mutex> lock(current->callMutex);
         auto prepared = prepare(*current, device, (*current).*client, method);
         if (!prepared) {
-            if (transportReason(prepared.error()) == TransportError::kUnavailable)
+            if (transportReason(prepared.error()) == StateError::kDisconnected)
                 lost(device, current);
             return tl::make_unexpected(prepared.error());
         }
@@ -418,29 +377,24 @@ class RequestLinks {
             onLost_(device);
     }
 
-    // Opens what a call of one method needs, once: the session, the method's
-    // client and the request notifier.
     template <class Payload, class Response>
     Expected<void> prepare(Link& link, std::string_view device,
                            std::unique_ptr<RequestClient<Payload, Response>>& client, RpcMethodDescriptor method) {
-        if (!link.session.replyListener) {
+        if (!link.session.isOpen()) {
             auto opened = link.session.open(serviceName_);
             if (!opened)
                 return opened;
         }
         if (!client) {
-            auto opened = link.session.template openClient<Payload, Response>(name_(device, method), 1, method.name);
+            auto opened = link.session.template openClient<Payload, Response>(name_(device, method), method.name);
             if (!opened)
                 return tl::make_unexpected(opened.error());
             client = std::move(*opened);
         }
-        if (!link.session.requestNotifier)
-            return link.session.openRequestReady(name_(device, readyLeaf_));
         return {};
     }
 
     const Name name_;
-    const std::string readyLeaf_;
     const OnLost onLost_;
     const std::string serviceName_;
     std::mutex mutex_;

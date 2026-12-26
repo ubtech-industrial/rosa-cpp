@@ -1,5 +1,7 @@
 #include "rosa/context/detail/ContextRuntime.h"
 
+#include <rosa/context/detail/RemoteGateway.h>
+
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -39,6 +41,7 @@ ContextRuntime::ContextRuntime(::std::shared_ptr<::rosa::context::ServiceGateway
     : keepAlive_(::std::move(keepAlive)),
       gateway_(::std::move(gateway)),
       hosting_(::std::move(hosting)),
+      sessions_(::std::make_shared<SessionPool>()),
       packageId_(::std::move(packageId)) {
     if (!gateway_) {
         throw ::std::invalid_argument("ContextRuntime needs a ServiceGateway");
@@ -51,6 +54,10 @@ const ::std::shared_ptr<::rosa::context::ServiceGateway>& ContextRuntime::gatewa
 
 const ::std::shared_ptr<ServiceHostingManager>& ContextRuntime::hosting() const noexcept {
     return hosting_;
+}
+
+const ::std::shared_ptr<SessionPool>& ContextRuntime::sessions() const noexcept {
+    return sessions_;
 }
 
 const ::std::string& ContextRuntime::packageId() const noexcept {

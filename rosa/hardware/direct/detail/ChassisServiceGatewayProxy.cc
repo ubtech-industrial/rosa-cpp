@@ -6,8 +6,8 @@
 
 namespace rosa::hardware::direct::detail {
 
-::tl::expected<::std::shared_ptr<Chassis>, ::rosa::context::ServiceGatewayFailure>
-ChassisServiceGatewayProxy::target() {
+::tl::expected<::std::shared_ptr<Chassis>, ::rosa::context::ServiceGatewayFailure> ChassisServiceGatewayProxy::target()
+    const {
     {
         ::std::lock_guard<::std::mutex> lock(mutex_);
         if (target_)

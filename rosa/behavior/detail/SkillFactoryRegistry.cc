@@ -10,25 +10,21 @@ std::size_t hashCombine(std::size_t seed, std::size_t value) noexcept {
     return seed ^ (value + static_cast<std::size_t>(0x9e3779b9) + (seed << 6) + (seed >> 2));
 }
 
-uint32_t versionOrOne(const tl::optional<uint32_t>& version) noexcept {
-    return version.value_or(1);
-}
-
 template <typename Entry>
 bool supports(const Entry& entry, const SkillRef& requested) {
-    const auto requestedVersion = versionOrOne(requested.version);
-    return requestedVersion == versionOrOne(entry.metadata->version);
+    return requested.version >= 1 && requested.version == entry.metadata->skillRef.version;
 }
 } // namespace
 
 std::size_t SkillFactoryRegistry::KeyHash::operator()(const Key& key) const noexcept {
     auto result = std::hash<std::string>{}(key.packageId);
     result = hashCombine(result, std::hash<std::string>{}(key.skillId));
+    result = hashCombine(result, std::hash<uint32_t>{}(key.version));
     return result;
 }
 
 SkillFactoryRegistry::Key SkillFactoryRegistry::makeKey(const SkillRef& key) {
-    return {key.packageId, key.skillId, versionOrOne(key.version)};
+    return {key.packageId, key.skillId, key.version};
 }
 
 tl::expected<void, SkillFactoryRegistrationError> SkillFactoryRegistry::registerSkill(SkillRef key,
@@ -62,18 +58,19 @@ tl::expected<void, SkillFactoryRegistrationError> SkillFactoryRegistry::register
                 return tl::make_unexpected(SkillFactoryRegistrationError::kEmptyPackageId);
             if (key.skillId.empty())
                 return tl::make_unexpected(SkillFactoryRegistrationError::kEmptySkillId);
-            const auto implementationVersion = versionOrOne(metadata.version);
-            const auto keyVersion = versionOrOne(key.version);
-            if (implementationVersion == 0 || keyVersion == 0)
+            if (metadata.skillRef.packageId.empty())
+                metadata.skillRef.packageId = key.packageId;
+            if (metadata.skillRef.version == 0 || key.version == 0)
                 return tl::make_unexpected(SkillFactoryRegistrationError::kVersionRequired);
             if (!registration.factory)
                 return tl::make_unexpected(SkillFactoryRegistrationError::kEmptyFactory);
-            if (metadata.maximumInstances && *metadata.maximumInstances == 0)
+            if (metadata.maxConcurrentExecutions == 0)
                 return tl::make_unexpected(SkillFactoryRegistrationError::kMaximumInstancesZero);
-            if (key.skillId != metadata.skillId || keyVersion != implementationVersion)
+            if (key.packageId != metadata.skillRef.packageId || key.skillId != metadata.skillRef.skillId ||
+                key.version != metadata.skillRef.version)
                 return tl::make_unexpected(SkillFactoryRegistrationError::kMetadataMismatch);
-            key.version = implementationVersion;
-            metadata.version = implementationVersion;
+            if (metadata.displayName.empty())
+                metadata.displayName = metadata.skillRef.skillId;
 
             auto canonicalMetadata = std::make_shared<const SkillMetadata>(metadata);
             const auto [it, inserted] = staged.emplace(
@@ -112,8 +109,8 @@ tl::expected<SkillFactoryRegistry::Instance, SkillFactoryCreateError> SkillFacto
         const auto it = entries_.find(makeKey(key));
         if (it == entries_.end() || !supports(it->second, key))
             return tl::make_unexpected(SkillFactoryCreateError::kNotHosted);
-        const auto maximumInstances = it->second.metadata->maximumInstances.value_or(1);
-        if (it->second.activeInstances >= maximumInstances)
+        const auto maxConcurrent = it->second.metadata->maxConcurrentExecutions;
+        if (it->second.activeInstances >= maxConcurrent)
             return tl::make_unexpected(SkillFactoryCreateError::kMaximumInstancesReached);
         factory = it->second.factory;
         metadata = it->second.metadata;

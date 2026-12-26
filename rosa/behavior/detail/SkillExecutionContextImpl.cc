@@ -19,7 +19,7 @@ SkillExecutionContextImpl::SkillExecutionContextImpl(SkillExecution execution,
 }
 
 bool SkillExecutionContextImpl::active(bool allowStopping) const {
-    const auto record = store_.snapshot(execution_.id);
+    const auto record = store_.snapshot(execution_.executionId);
     return record && record->localState != LocalExecutionState::kTerminal &&
            record->localState != LocalExecutionState::kStopped &&
            (allowStopping || record->localState != LocalExecutionState::kStopping) && !record->terminalClaimed;
@@ -30,223 +30,222 @@ SkillExecutionContextImpl::ReportingError SkillExecutionContextImpl::localReport
     return ReportingError{reason, 0, std::move(message)};
 }
 
-SkillExecutionContextImpl::ChildError SkillExecutionContextImpl::localChildError(ChildSkillSchedulingError reason,
+SkillExecutionContextImpl::ChildError SkillExecutionContextImpl::localChildError(SkillExecutionError reason,
                                                                                  std::string message) {
     return ChildError{reason, 0, std::move(message)};
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportProgress(
     JsonDocument progress) {
-    if (!active())
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+    if (!active(true))
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        return reporter_.reportProgress(sessionProvider_(), execution_.id, std::move(progress));
+        return reporter_.reportProgress(sessionProvider_(), execution_.executionId, std::move(progress));
     } catch (const std::exception& error) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, error.what()})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, error.what()})));
     } catch (...) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, "reportProgress failed"})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, "reportProgress failed"})));
     }
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportCheckpoint(
     JsonDocument checkpoint) {
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        return reporter_.reportCheckpoint(sessionProvider_(), execution_.id, std::move(checkpoint));
+        return reporter_.reportCheckpoint(sessionProvider_(), execution_.executionId, std::move(checkpoint));
     } catch (const std::exception& error) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, error.what()})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, error.what()})));
     } catch (...) {
-        return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, "reportCheckpoint failed"})));
+        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
+            ReportingError{rosa::remote::TransportError::kPeerFault, 0, "reportCheckpoint failed"})));
     }
 }
 
-async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportPaused() {
-    if (!active())
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportPaused(
+    SkillResumeReadiness readiness) {
+    if (!active(true))
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        auto task = reporter_.reportPaused(sessionProvider_(), execution_.id);
+        auto task = reporter_.reportPaused(sessionProvider_(), execution_.executionId, readiness);
         auto self = shared_from_this();
         return task.then([self](tl::expected<void, ReportingError> result) {
             if (result)
-                static_cast<void>(
-                    self->store_.setState(self->execution_.id, LocalExecutionState::kPaused, SkillState::kPaused));
+                static_cast<void>(self->store_.setState(self->execution_.executionId, LocalExecutionState::kPaused,
+                                                        SkillExecutionState::kPaused));
             return result;
         });
     } catch (...) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, "reportPaused failed"})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, "reportPaused failed"})));
     }
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>>
-SkillExecutionContextImpl::reportResumeIntervention() {
+SkillExecutionContextImpl::requireResumeIntervention() {
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        return reporter_.reportResumeIntervention(sessionProvider_(), execution_.id);
+        return reporter_.requireResumeIntervention(sessionProvider_(), execution_.executionId);
     } catch (const std::exception& error) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, error.what()})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, error.what()})));
     } catch (...) {
         return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            ReportingError{rosa::TransportError::kInternal, 0, "reportResumeIntervention failed"})));
+            ReportingError{rosa::remote::TransportError::kPeerFault, 0, "requireResumeIntervention failed"})));
     }
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>>
 SkillExecutionContextImpl::clearResumeIntervention() {
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        return reporter_.clearResumeIntervention(sessionProvider_(), execution_.id);
+        return reporter_.clearResumeIntervention(sessionProvider_(), execution_.executionId);
     } catch (const std::exception& error) {
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, error.what()})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, error.what()})));
     } catch (...) {
-        return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, "clearResumeIntervention failed"})));
+        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
+            ReportingError{rosa::remote::TransportError::kPeerFault, 0, "clearResumeIntervention failed"})));
     }
 }
 
 template <typename Call>
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::terminal(
-    Call&& call, SkillState state, bool allowStopping) {
-    const auto claim = store_.claimTerminal(execution_.id, LocalExecutionState::kStopping, allowStopping);
+    Call&& call, SkillExecutionState state, bool allowStopping) {
+    const auto claim = store_.claimTerminal(execution_.executionId, LocalExecutionState::kStopping, allowStopping);
     if (!claim)
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(localReportingError(
-            SkillReportingError::kSkillExecutionAlreadyTerminated, "terminal state already claimed"))));
+        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
+            localReportingError(SkillReportingError::kAlreadyTerminal, "terminal state already claimed"))));
     async::task<tl::expected<void, ReportingError>> task;
     try {
         task = call();
     } catch (const std::exception& error) {
-        store_.releaseTerminalClaim(execution_.id);
+        store_.releaseTerminalClaim(execution_.executionId);
         return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, error.what()})));
+            tl::make_unexpected(ReportingError{rosa::remote::TransportError::kPeerFault, 0, error.what()})));
     } catch (...) {
-        store_.releaseTerminalClaim(execution_.id);
-        return async::make_task(tl::expected<void, ReportingError>(
-            tl::make_unexpected(ReportingError{rosa::TransportError::kInternal, 0, "terminal report failed"})));
+        store_.releaseTerminalClaim(execution_.executionId);
+        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
+            ReportingError{rosa::remote::TransportError::kPeerFault, 0, "terminal report failed"})));
     }
     auto self = shared_from_this();
     return task.then([self, state](tl::expected<void, ReportingError> result) {
         if (!result) {
-            self->store_.releaseTerminalClaim(self->execution_.id);
+            self->store_.releaseTerminalClaim(self->execution_.executionId);
             return result;
         }
-        if (!self->store_.completeTerminal(self->execution_.id, state))
+        if (!self->store_.completeTerminal(self->execution_.executionId, state))
             return result;
         if (self->terminalReleaseCallback_)
-            self->terminalReleaseCallback_(self->execution_.id);
+            self->terminalReleaseCallback_(self->execution_.executionId);
         return result;
     });
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportSucceeded(
     tl::optional<JsonDocument> result) {
-    // 停止请求（kStopping）期间也接受成功/失败上报：子执行在 onStop() 里做“优雅收尾”
-    // 时，动作可能在停止请求之后才自然完成或中止，这个结果不应该被丢弃。
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     return terminal(
         [this, result = std::move(result)]() mutable {
-            return reporter_.reportSucceeded(sessionProvider_(), execution_.id, std::move(result));
+            return reporter_.reportSucceeded(sessionProvider_(), execution_.executionId, std::move(result));
         },
-        SkillState::kSucceeded, true);
+        SkillExecutionState::kSucceeded, true);
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportFailed(
     JsonDocument failure) {
-    // 与 succeed 同理：收尾阶段判定动作中止时要能带回原始错误码。
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
     return terminal(
         [this, failure = std::move(failure)]() mutable {
-            return reporter_.reportFailed(sessionProvider_(), execution_.id, std::move(failure));
+            return reporter_.reportFailed(sessionProvider_(), execution_.executionId, std::move(failure));
         },
-        SkillState::kFailed, true);
+        SkillExecutionState::kFailed, true);
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ReportingError>> SkillExecutionContextImpl::reportStopped() {
     if (!active(true))
-        return async::make_task(tl::expected<void, ReportingError>(tl::make_unexpected(
-            localReportingError(SkillReportingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
-    return terminal([this] { return reporter_.reportStopped(sessionProvider_(), execution_.id); }, SkillState::kStopped,
-                    true);
+        return async::make_task(tl::expected<void, ReportingError>(
+            tl::make_unexpected(localReportingError(SkillReportingError::kAlreadyTerminal, "execution is terminal"))));
+    return terminal([this] { return reporter_.reportStopped(sessionProvider_(), execution_.executionId); },
+                    SkillExecutionState::kStopped, true);
 }
 
-async::task<tl::expected<SkillExecution, rosa::Failure<StartChildSkillError, rosa::TransportError>>>
-SkillExecutionContextImpl::startChild(SkillRef skillRef, tl::optional<JsonDocument> instruction) {
-    if (!active())
-        return async::make_task(tl::expected<SkillExecution, rosa::Failure<StartChildSkillError, rosa::TransportError>>(
-            tl::make_unexpected(rosa::Failure<StartChildSkillError, rosa::TransportError>(
-                StartChildSkillError::kSkillExecutionAlreadyTerminated))));
+async::task<tl::expected<SkillExecution, SkillExecutionContextImpl::ChildError>> SkillExecutionContextImpl::startChild(
+    SkillRef skillRef, tl::optional<JsonDocument> instruction) {
+    if (!active(true))
+        return async::make_task(tl::expected<SkillExecution, ChildError>(
+            tl::make_unexpected(localChildError(SkillExecutionError::kAlreadyTerminal, "execution is terminal"))));
     try {
-        return childClient_.startChild(sessionProvider_(), execution_.id, std::move(skillRef), std::move(instruction));
+        return childClient_.startChild(sessionProvider_(), execution_.executionId, std::move(skillRef),
+                                       std::move(instruction));
     } catch (...) {
-        return async::make_task(tl::expected<SkillExecution, rosa::Failure<StartChildSkillError, rosa::TransportError>>(
-            tl::make_unexpected(rosa::Failure<StartChildSkillError, rosa::TransportError>(
-                rosa::TransportError::kInternal, 0, "startChild failed"))));
+        return async::make_task(tl::expected<SkillExecution, ChildError>(
+            tl::make_unexpected(ChildError{rosa::remote::TransportError::kPeerFault, 0, "startChild failed"})));
     }
 }
 
-template <typename Call>
-async::task<tl::expected<void, SkillExecutionContextImpl::ChildError>> childControl(Call&& call) {
+template <typename Result, typename Call>
+async::task<tl::expected<Result, SkillExecutionContextImpl::ChildError>> childControl(Call&& call) {
     try {
         return call();
     } catch (...) {
-        return async::make_task(tl::expected<void, SkillExecutionContextImpl::ChildError>(tl::make_unexpected(
-            SkillExecutionContextImpl::ChildError{rosa::TransportError::kInternal, 0, "child control failed"})));
+        return async::make_task(tl::expected<Result, SkillExecutionContextImpl::ChildError>(
+            tl::make_unexpected(SkillExecutionContextImpl::ChildError{rosa::remote::TransportError::kPeerFault, 0,
+                                                                      "child control failed"})));
     }
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ChildError>> SkillExecutionContextImpl::pauseChild(
-    std::string childExecutionId) {
-    if (!active())
-        return async::make_task(tl::expected<void, ChildError>(tl::make_unexpected(
-            localChildError(ChildSkillSchedulingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
-    return childControl([this, childExecutionId = std::move(childExecutionId)]() mutable {
-        return childClient_.pauseChild(sessionProvider_(), execution_.id, std::move(childExecutionId));
+    SkillExecutionId childExecutionId, SkillPauseBoundary boundary) {
+    if (!active(true))
+        return async::make_task(tl::expected<void, ChildError>(
+            tl::make_unexpected(localChildError(SkillExecutionError::kAlreadyTerminal, "execution is terminal"))));
+    return childControl<void>([this, childExecutionId = std::move(childExecutionId), boundary]() mutable {
+        return childClient_.pauseChild(sessionProvider_(), execution_.executionId, std::move(childExecutionId),
+                                       boundary);
     });
 }
 
 async::task<tl::expected<void, SkillExecutionContextImpl::ChildError>> SkillExecutionContextImpl::resumeChild(
-    std::string childExecutionId) {
-    if (!active())
-        return async::make_task(tl::expected<void, ChildError>(tl::make_unexpected(
-            localChildError(ChildSkillSchedulingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
-    return childControl([this, childExecutionId = std::move(childExecutionId)]() mutable {
-        return childClient_.resumeChild(sessionProvider_(), execution_.id, std::move(childExecutionId));
+    SkillExecutionId childExecutionId) {
+    if (!active(true))
+        return async::make_task(tl::expected<void, ChildError>(
+            tl::make_unexpected(localChildError(SkillExecutionError::kAlreadyTerminal, "execution is terminal"))));
+    return childControl<void>([this, childExecutionId = std::move(childExecutionId)]() mutable {
+        return childClient_.resumeChild(sessionProvider_(), execution_.executionId, std::move(childExecutionId));
     });
 }
 
-async::task<tl::expected<void, SkillExecutionContextImpl::ChildError>> SkillExecutionContextImpl::stopChild(
-    std::string childExecutionId) {
-    if (!active())
-        return async::make_task(tl::expected<void, ChildError>(tl::make_unexpected(
-            localChildError(ChildSkillSchedulingError::kSkillExecutionAlreadyTerminated, "execution is terminal"))));
-    return childControl([this, childExecutionId = std::move(childExecutionId)]() mutable {
-        return childClient_.stopChild(sessionProvider_(), execution_.id, std::move(childExecutionId));
+async::task<tl::expected<SkillStopOutcome, SkillExecutionContextImpl::ChildError>> SkillExecutionContextImpl::stopChild(
+    SkillExecutionId childExecutionId, SkillStopMode mode) {
+    if (!active(true))
+        return async::make_task(tl::expected<SkillStopOutcome, ChildError>(
+            tl::make_unexpected(localChildError(SkillExecutionError::kAlreadyTerminal, "execution is terminal"))));
+    return childControl<SkillStopOutcome>([this, childExecutionId = std::move(childExecutionId), mode]() mutable {
+        return childClient_.stopChild(sessionProvider_(), execution_.executionId, std::move(childExecutionId), mode);
     });
 }
 
-::rosa::StateView<::rosa::behavior::SkillStatus,
-                  ::rosa::Issue<::rosa::behavior::ChildSkillObservationError, ::rosa::TransportError>>
+::rosa::StateView<::rosa::behavior::SkillExecutionStatus,
+                  ::rosa::ErrorSet<::rosa::behavior::SkillExecutionError, ::rosa::remote::TransportError>>
 SkillExecutionContextImpl::observeChildStatus(SkillExecutionId childExecutionId) const {
-    if (!active())
+    if (!active(true))
         return {};
-    return childClient_.observeChildStatus(sessionProvider_(), execution_.id, std::move(childExecutionId));
+    return childClient_.observeChildStatus(sessionProvider_(), execution_.executionId, std::move(childExecutionId));
 }
 
 } // namespace rosa::behavior::detail

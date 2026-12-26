@@ -2,88 +2,173 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <iox2/iceoryx2.hpp>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
-#include "rosa/direct/detail/HandleFactory.h"
-#include "rosa/direct/detail/Iceoryx2Reader.h"
-#include "rosa/direct/detail/Iceoryx2Writer.h"
+#include "rosa/direct/Domain.h"
+#include "rosa/direct/Payload.h"
+#include "rosa/direct/Topic.h"
 #include "rosa/hardware/detail/JointControlServiceGatewayProxy.h"
+#include "rosa/hardware/direct/Common.h"
+#include "rosa/hardware/direct/DirectChannel.h"
+#include "rosa/hardware/direct/detail/DirectRuntime.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Protocol.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Requests.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Streams.h"
 #include "rosa/hardware/direct/detail/ServantPort.h"
+#include "rosa/hardware/direct/detail/WireValues.h"
 
 namespace rosa::hardware::direct::detail {
 namespace {
 
-using ::rosa::direct::Loan;
-using ::rosa::direct::detail::HandleFactory;
-using ::rosa::direct::detail::Iceoryx2Node;
-constexpr auto kIpc = ::iox2::ServiceType::Ipc;
-using TargetPayload = ::iox2::bb::Slice<JointTarget>;
-using SetTargetsServer = RequestServer<TargetPayload, Reply>;
-using GetJointIdsServer = RequestServer<NoArguments, JointIdsReply>;
-using JointIdsServer = RequestServer<JointIds, Reply>;
-using StatesWriter = ::rosa::direct::detail::Iceoryx2WriterCore<JointStateGroup, void, JointStateGroup>;
-using StatusesStream = StateStream<JointStatusGroup>;
+using ::rosa::hardware::direct::Loan;
+using ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
+using TargetPayload = ::rosa::direct::Framed<JointTargetsHeader, JointTarget>;
+using InfoStream = StateStream<JointServiceInfoWire>;
+using StatesStream = SampleStream<::rosa::direct::Fixed<JointStateGroup>>;
 
-tl::unexpected<Failure<TransportError>> failure(TransportError error) {
-    return tl::make_unexpected(Failure<TransportError>(error));
+constexpr uint8_t kModePosition = 1u << 0;
+constexpr uint8_t kModeVelocity = 1u << 1;
+constexpr uint8_t kModeEffort = 1u << 2;
+
+tl::unexpected<TransportFailure> failure(TransportError error) {
+    return tl::make_unexpected(TransportFailure(error));
 }
 
-Timestamp now() noexcept {
-    return std::chrono::time_point_cast<Timestamp::duration>(std::chrono::steady_clock::now());
+bool toServiceInfoWire(const JointControlServant::Description& desc, JointServiceInfoWire& wire) {
+    wire = JointServiceInfoWire{};
+    if (desc.joints.empty() || desc.joints.size() > kMaxJoints || desc.groups.size() > kMaxJointGroups)
+        return false;
+    std::unordered_map<std::string, uint8_t> indexById;
+    for (size_t i = 0; i < desc.joints.size(); ++i) {
+        const auto& j = desc.joints[i];
+        if (j.jointId.empty() || j.jointId.size() > kMaxJointIdLength || !knownEnumerator(j.jointType))
+            return false;
+        if (!indexById.emplace(j.jointId, static_cast<uint8_t>(i)).second)
+            return false;
+        if (!std::isfinite(j.maxVelocity) || j.maxVelocity < 0.0 || !std::isfinite(j.maxEffort) || j.maxEffort < 0.0)
+            return false;
+        if (j.jointType == JointType::kContinuous) {
+            if (j.positionLimits.has_value())
+                return false;
+        } else {
+            if (!j.positionLimits || !std::isfinite(j.positionLimits->minPosition) ||
+                !std::isfinite(j.positionLimits->maxPosition) ||
+                j.positionLimits->minPosition > j.positionLimits->maxPosition)
+                return false;
+        }
+        JointDescriptorWire jw;
+        if (!jw.jointId.tryAssign(j.jointId))
+            return false;
+        jw.jointType = j.jointType;
+        uint8_t mask = 0;
+        for (JointControlMode mode : j.supportedControlModes) {
+            switch (mode) {
+            case JointControlMode::kPosition:
+                mask |= kModePosition;
+                break;
+            case JointControlMode::kVelocity:
+                mask |= kModeVelocity;
+                break;
+            case JointControlMode::kEffort:
+                mask |= kModeEffort;
+                break;
+            default:
+                return false;
+            }
+        }
+        jw.supportedModesMask = mask;
+        jw.positionLimits = j.positionLimits;
+        jw.maxVelocity = j.maxVelocity;
+        jw.maxEffort = j.maxEffort;
+        if (!wire.joints.tryPushBack(jw))
+            return false;
+    }
+    for (size_t i = 0; i < desc.groups.size(); ++i) {
+        const auto& g = desc.groups[i];
+        if (g.groupId.empty() || g.groupId.size() > kMaxJointGroupIdLength ||
+            g.defaultWatchdogTimeout <= std::chrono::nanoseconds::zero())
+            return false;
+        for (size_t k = 0; k < i; ++k)
+            if (desc.groups[k].groupId == g.groupId)
+                return false;
+        JointGroupDescriptorWire gw;
+        if (!gw.groupId.tryAssign(g.groupId))
+            return false;
+        gw.defaultWatchdogTimeoutNs = g.defaultWatchdogTimeout.count();
+        for (const auto& memberId : g.jointIds) {
+            auto it = indexById.find(memberId);
+            if (it == indexById.end() || !gw.memberIndices.tryPushBack(it->second))
+                return false;
+        }
+        if (!wire.groups.tryPushBack(gw))
+            return false;
+    }
+    return true;
 }
 
-// The state and status writers, attached to the servant while the host runs.
 class Iceoryx2JointPort final : public JointServantPort {
    public:
-    Iceoryx2JointPort(std::string deviceId, std::shared_ptr<StatesWriter> states,
-                      std::shared_ptr<StatusesStream> statuses)
-        : deviceId_(std::move(deviceId)), states_(std::move(states)), statuses_(std::move(statuses)) {
+    Iceoryx2JointPort(std::string deviceId, std::vector<JointId> order, std::shared_ptr<InfoStream> info,
+                      std::shared_ptr<StatesStream> states)
+        : deviceId_(std::move(deviceId)),
+          order_(std::move(order)),
+          info_(std::move(info)),
+          states_(std::move(states)),
+          sequence_(std::make_shared<std::atomic<uint64_t>>(0)) {
     }
+
     tl::expected<Loan<JointStateGroup>, FailureType> loanStates() override {
-        return states_->loan();
+        auto loaned = states_->publisher().loan();
+        if (!loaned)
+            return tl::make_unexpected(mapDirectError(loaned.error()));
+        (void)(*loaned)->joints.tryResize(order_.size());
+        for (size_t i = 0; i < order_.size(); ++i)
+            (*loaned)->joints[i].jointId = order_[i];
+        return makeFixedLoan<JointStateGroup>(
+            std::move(*loaned), states_.get(), [order = order_, sequence = sequence_](JointStateGroup& group) {
+                if (group.joints.size() != order.size() || !group.valid())
+                    return false;
+                for (size_t i = 0; i < order.size(); ++i)
+                    if (group.joints[i].jointId != order[i])
+                        return false;
+                if (group.sequence == 0)
+                    group.sequence = sequence->fetch_add(1, std::memory_order_relaxed) + 1;
+                if (group.sampledAt == Uptime{})
+                    group.sampledAt = uptimeNow();
+                return true;
+            });
     }
     tl::expected<void, FailureType> writeStates(Loan<JointStateGroup>&& states) override {
-        if (!HandleFactory::ownedBy(states, states_->owner()))
-            return failure(TransportError::kInvalidArgument);
-        return HandleFactory::write(std::move(states));
+        if (!DirectChannelAccess::ownedBy(states, states_.get()))
+            return failure(TransportError::kProtocol);
+        return DirectChannelAccess::writeLoan(std::move(states));
     }
-    tl::expected<::rosa::direct::Reader<JointStates>, FailureType> openStates(
+    tl::expected<::rosa::hardware::direct::Reader<JointStates>, FailureType> openStates(
         std::shared_ptr<const JointSelection> selection) override {
         return openIceoryx2JointStates(deviceId_, std::move(selection));
     }
-    tl::expected<void, FailureType> writeStatuses(const JointStatusGroup& group) override {
-        return statuses_->write(group);
-    }
     void close() noexcept {
         states_->close();
-        statuses_->close();
+        info_->close();
     }
 
    private:
     const std::string deviceId_;
-    const std::shared_ptr<StatesWriter> states_;
-    const std::shared_ptr<StatusesStream> statuses_;
+    const std::vector<JointId> order_;
+    const std::shared_ptr<InfoStream> info_;
+    const std::shared_ptr<StatesStream> states_;
+    const std::shared_ptr<std::atomic<uint64_t>> sequence_;
 };
 
-// A FIFO of deferred apply work (setTargets/enable/disable), run by one
-// dedicated thread so a slow hook never blocks the request-polling thread,
-// getJointIds or the status welcome behind it. Each item still waits for the
-// same applyMutex as every other caller (ServantAccess::apply/enable/disable,
-// local or remote), so the three hooks never run concurrently with each
-// other -- only the thread that waits for a slow one changes. stop() lets the
-// item in progress, if any, finish (it cannot be interrupted mid-hook), then
-// drops whatever is still queued without running it; the proxies behind those
-// requests see the host disconnect, as they would on any other shutdown.
 class ApplyQueue {
    public:
     void push(std::function<void()> work) {
@@ -118,7 +203,6 @@ class ApplyQueue {
         }
         condition_.notify_one();
     }
-    // Ready for a later start(), once the previous run() has returned.
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = false;
@@ -139,84 +223,71 @@ struct JointControlServiceIceoryx2Host::Impl {
         : deviceId(std::move(device)), servant(std::move(hosted)), options(opts) {
     }
 
-    StreamSizing sizing() const noexcept {
-        return StreamSizing{options.maxReaders, options.queueDepth, options.maxLeases};
-    }
-
     tl::expected<void, FailureType> open() {
-        auto created = ::iox2::NodeBuilder().signal_handling_mode(::iox2::SignalHandlingMode::Disabled).create<kIpc>();
-        if (!created.has_value())
-            return failure(TransportError::kUnavailable);
-        auto node = std::make_shared<Iceoryx2Node>(std::move(created.value()));
-        // A crashed predecessor's publisher would otherwise occupy the single slot.
-        ::rosa::direct::detail::cleanupDeadIceoryx2Nodes(*node);
-        auto states = openStates(node);
+        const StreamSizing infoSizing{options.maxReaders, 2, options.maxLeases};
+        auto info = InfoStream::open(jointInfoName(deviceId), infoSizing);
+        if (!info)
+            return tl::make_unexpected(info.error());
+        JointServiceInfoWire infoWire;
+        if (!toServiceInfoWire(servant->description(), infoWire))
+            return failure(TransportError::kProtocol);
+        if (auto written = (*info)->write(infoWire); !written)
+            return written;
+
+        ::rosa::direct::TopicOptions stateOpts;
+        stateOpts.queueDepth = options.queueDepth;
+        stateOpts.historyDepth = 1;
+        stateOpts.maxSubscribers = options.maxReaders;
+        stateOpts.maxLeasesPerSubscriber = options.maxLeases;
+        stateOpts.maxLoans = 2;
+        stateOpts.overflowPolicy = ::rosa::direct::OverflowPolicy::kDropOldest;
+        auto states = StatesStream::open(jointStatesName(deviceId), stateOpts);
         if (!states)
             return tl::make_unexpected(states.error());
-        auto statuses = StatusesStream::open(node, jointStatusesName(deviceId), sizing());
-        if (!statuses)
-            return tl::make_unexpected(statuses.error());
-        statusesStream = *statuses;
-        auto ready = responder.open(node, jointRequestsReadyName(deviceId), options.maxProxies,
-                                    ::rosa::hardware::kJointControlServiceServiceName);
-        if (!ready)
-            return ready;
 
-        auto setTargets =
-            responder.openServer<TargetPayload, Reply>(jointSetTargetsName(deviceId), kJointSetTargets.name);
-        auto getJointIds =
-            responder.openServer<NoArguments, JointIdsReply>(jointGetJointIdsName(deviceId), kJointGetJointIds.name);
-        auto enable = responder.openServer<JointIds, Reply>(jointEnableName(deviceId), kJointEnable.name);
-        auto disable = responder.openServer<JointIds, Reply>(jointDisableName(deviceId), kJointDisable.name);
-        if (!setTargets || !getJointIds || !enable || !disable)
-            return failure(TransportError::kUnavailable);
-        setTargetsServer = std::move(*setTargets);
-        getJointIdsServer = std::move(*getJointIds);
-        enableServer = std::move(*enable);
-        disableServer = std::move(*disable);
-        port = std::make_shared<Iceoryx2JointPort>(deviceId, std::move(*states), std::move(*statuses));
+        std::vector<JointId> order;
+        order.reserve(servant->jointIds().size());
+        for (const auto& id : servant->jointIds())
+            order.push_back(makeInlineString<kMaxJointIdLength>(id));
+        port = std::make_shared<Iceoryx2JointPort>(deviceId, std::move(order), std::move(*info), std::move(*states));
+
+        if (auto ready = responder.open(options.maxProxies, ::rosa::hardware::kJointControlServiceServiceName); !ready)
+            return ready;
+        const bool attached =
+            static_cast<bool>(responder.attachDeferred<TargetPayload, Reply>(
+                jointSetTargetsName(deviceId), kJointSetTargets.name,
+                [this](Iceoryx2Responder::Pending<TargetPayload, Reply> pending) { deferSetTargets(pending); },
+                kMaxJoints)) &&
+            static_cast<bool>(
+                responder.attachDeferred<JointIds, Reply>(jointEnableName(deviceId), kJointEnable.name,
+                                                          [this](Iceoryx2Responder::Pending<JointIds, Reply> pending) {
+                                                              deferJointIdsCall(pending, &ServantAccess::enable);
+                                                          })) &&
+            static_cast<bool>(
+                responder.attachDeferred<JointIds, Reply>(jointDisableName(deviceId), kJointDisable.name,
+                                                          [this](Iceoryx2Responder::Pending<JointIds, Reply> pending) {
+                                                              deferJointIdsCall(pending, &ServantAccess::disable);
+                                                          })) &&
+            static_cast<bool>(responder.attachDeferred<JointIds, Reply>(
+                jointStopControlledName(deviceId), kJointStopControlled.name,
+                [this](Iceoryx2Responder::Pending<JointIds, Reply> pending) {
+                    deferJointIdsCall(pending, &ServantAccess::stopControlled);
+                }));
+        if (!attached)
+            return failure(TransportError::kDisconnected);
         if (!ServantAccess::attach(*servant, port))
-            return failure(TransportError::kFailedPrecondition);
+            return failure(TransportError::kProtocol);
         applyQueue.reset();
         try {
             applyThread = std::thread([this] { applyQueue.run(); });
         } catch (...) {
-            return failure(TransportError::kResourceExhausted);
+            return failure(TransportError::kOverloaded);
         }
-        return {};
+        return responder.start();
     }
 
-    tl::expected<std::shared_ptr<StatesWriter>, FailureType> openStates(const std::shared_ptr<Iceoryx2Node>& node) {
-        auto stream = openStatePublisher<JointStateGroup>(*node, jointStatesName(deviceId), sizing(), 2);
-        if (!stream)
-            return tl::make_unexpected(stream.error());
-        std::vector<JointId> order(ids.begin(), ids.end());
-        auto sequence = std::make_shared<std::atomic<uint64_t>>(0);
-        return StatesWriter::assemble(
-            node, std::move(stream->publisher), std::move(stream->notifier),
-            [order](StatesWriter::SampleUninit&, JointStateGroup& group) {
-                (void)group.states.resize(order.size());
-                for (size_t i = 0; i < order.size(); ++i)
-                    group.states[i].jointId = order[i];
-            },
-            [order, sequence](StatesWriter::SampleUninit&, JointStateGroup& group) {
-                if (group.states.size() != order.size() || !group.valid())
-                    return false;
-                for (size_t i = 0; i < order.size(); ++i)
-                    if (group.states[i].jointId != order[i])
-                        return false;
-                group.sequence = sequence->fetch_add(1, std::memory_order_relaxed) + 1;
-                if (group.timestamp == Timestamp{})
-                    group.timestamp = now();
-                return true;
-            });
-    }
-
-    // The apply thread is stopped and joined first: it cannot be interrupted
-    // mid-hook, so this may wait for one to finish, same as IMU calibration.
-    // Only then is the port detached, so new servant calls fail with
-    // kUnavailable; one already holding the port fails on the closed writer.
     void close() noexcept {
+        responder.close();
         applyQueue.stop();
         if (applyThread.joinable())
             applyThread.join();
@@ -225,71 +296,41 @@ struct JointControlServiceIceoryx2Host::Impl {
             port->close();
             port.reset();
         }
-        nextReaderCheck = {};
-        statusesStream.reset();
-        setTargetsServer.reset();
-        getJointIdsServer.reset();
-        enableServer.reset();
-        disableServer.reset();
-        responder.close();
     }
 
-    // setTargets, enable and disable are only copied and queued here, so a
-    // slow applyEnable/applyDisable never holds up this thread: getJointIds,
-    // the status welcome and draining the other two servers all keep
-    // running. The queued work still serializes through applyMutex (see
-    // ApplyQueue), so the three hooks never run concurrently with each other.
-    void serve() {
-        while (running.load(std::memory_order_acquire)) {
-            bool handled =
-                responder.drainDeferred(*setTargetsServer, [this](auto pending) { deferSetTargets(pending); });
-            handled |= responder.drain(*getJointIdsServer, [this](auto&, JointIdsReply& reply) { describe(reply); });
-            handled |= responder.drainDeferred(
-                *enableServer, [this](auto pending) { deferEnableOrDisable(pending, &ServantAccess::enable); });
-            handled |= responder.drainDeferred(
-                *disableServer, [this](auto pending) { deferEnableOrDisable(pending, &ServantAccess::disable); });
-            welcomeStatusReaders();
-            if (!handled)
-                responder.wait();
-        }
-    }
-
-    // Statuses are written rarely, so a reader that connected since the last
-    // write would wait for the next one; at most once per wait, hand readers
-    // that joined the latest group.
-    void welcomeStatusReaders() {
-        const auto now = std::chrono::steady_clock::now();
-        if (now < nextReaderCheck)
-            return;
-        nextReaderCheck = now + Iceoryx2Responder::kWait;
-        statusesStream->welcome();
-    }
-
-    // The payload is copied out of request memory (still writable by the
-    // client) right here, on the polling thread, before it is queued; only
-    // the already-copied, shape-checked data and the pending reply cross into
-    // the apply thread.
     void deferSetTargets(Iceoryx2Responder::Pending<TargetPayload, Reply>& pending) {
-        const auto payload = pending.payload();
-        const size_t count = payload.number_of_elements();
-        auto local = std::make_shared<std::array<JointTarget, kMaxJoints>>();
-        const size_t copied = count <= kMaxJoints ? count : 0;
-        if (copied != 0)
-            std::memcpy(local->data(), payload.data(), copied * sizeof(JointTarget));
         auto shared = std::make_shared<Iceoryx2Responder::Pending<TargetPayload, Reply>>(std::move(pending));
-        applyQueue.push([this, local, copied, shared] {
+        applyQueue.push([this, shared] {
             Reply reply{};
-            // Queued behind an earlier slow call, it may have expired while
-            // waiting; recheck rather than run a hook nobody still awaits.
             if (shared->expired()) {
-                reply.transportError = static_cast<int32_t>(TransportError::kDeadlineExceeded);
+                reply.transportError = static_cast<int32_t>(TransportError::kTimeout);
                 shared->answer(reply);
                 return;
             }
-            const gsl::span<const JointTarget> targets(local->data(), copied);
-            tl::expected<void, SetJointTargetError> result = tl::make_unexpected(SetJointTargetError::kInvalidTarget);
-            if (validTargets(targets))
-                result = ServantAccess::apply(*servant, targets);
+            const auto payload = shared->payload();
+            const JointTargetsHeader header = payload.header();
+            const auto elements = payload.elements();
+            const size_t count = elements.size();
+            if (!header.watchdogTimeoutNs.isValid()) {
+                reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                shared->answer(reply);
+                return;
+            }
+            if (count > kMaxJoints) {
+                reply.hasDomainError = 1;
+                reply.domainError = static_cast<int32_t>(JointControlError::kInvalidTarget);
+                shared->answer(reply);
+                return;
+            }
+            if (count == 0) {
+                reply.accepted = 1;
+                shared->answer(reply);
+                return;
+            }
+            tl::optional<std::chrono::nanoseconds> wd;
+            if (header.watchdogTimeoutNs.hasValue())
+                wd = std::chrono::nanoseconds(header.watchdogTimeoutNs.value());
+            auto result = ServantAccess::applyTargets(*servant, elements, wd);
             reply.accepted = result ? 1 : 0;
             reply.hasDomainError = result ? 0 : 1;
             reply.domainError = result ? 0 : static_cast<int32_t>(result.error());
@@ -297,21 +338,16 @@ struct JointControlServiceIceoryx2Host::Impl {
         });
     }
 
-    // Shared by enable and disable: hook is &ServantAccess::enable or
-    // &ServantAccess::disable, whose results differ only in their domain
-    // error type, which fail() dispatches on.
     template <class Hook>
-    void deferEnableOrDisable(Iceoryx2Responder::Pending<JointIds, Reply>& pending, Hook hook) {
+    void deferJointIdsCall(Iceoryx2Responder::Pending<JointIds, Reply>& pending, Hook hook) {
         const JointIds copy = pending.payload();
         auto shared = std::make_shared<Iceoryx2Responder::Pending<JointIds, Reply>>(std::move(pending));
         applyQueue.push([this, copy, shared, hook] {
             Reply reply{};
-            // Queued behind an earlier slow call, it may have expired while
-            // waiting; recheck rather than run a hook nobody still awaits.
             if (shared->expired()) {
-                reply.transportError = static_cast<int32_t>(TransportError::kDeadlineExceeded);
-            } else if (!copy.valid()) {
-                reply.transportError = static_cast<int32_t>(TransportError::kInvalidArgument);
+                reply.transportError = static_cast<int32_t>(TransportError::kTimeout);
+            } else if (!copy.isValid()) {
+                reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
             } else if (auto result = hook(*servant, copy.view())) {
                 reply.accepted = 1;
             } else {
@@ -321,27 +357,12 @@ struct JointControlServiceIceoryx2Host::Impl {
         });
     }
 
-    void describe(JointIdsReply& reply) {
-        for (const auto& id : ids)
-            (void)reply.jointIds.push_back(JointId(id));
-    }
-
     const std::string deviceId;
     const std::shared_ptr<JointControlServant> servant;
     const JointControlHostOptions options;
-    // The servant's joint list, read at start.
-    std::vector<std::string> ids;
     std::shared_ptr<Iceoryx2JointPort> port;
     Iceoryx2Responder responder;
-    std::unique_ptr<SetTargetsServer> setTargetsServer;
-    std::unique_ptr<GetJointIdsServer> getJointIdsServer;
-    std::unique_ptr<JointIdsServer> enableServer;
-    std::unique_ptr<JointIdsServer> disableServer;
-    std::shared_ptr<StatusesStream> statusesStream;
-    std::chrono::steady_clock::time_point nextReaderCheck{};
     std::atomic<bool> running{false};
-    std::thread thread;
-    // Runs setTargets/enable/disable in arrival order, off the request thread.
     ApplyQueue applyQueue;
     std::thread applyThread;
 };
@@ -360,30 +381,20 @@ tl::expected<void, JointControlServiceIceoryx2Host::FailureType> JointControlSer
     if (running())
         return {};
     if (!impl_->servant || ServantAccess::attached(*impl_->servant))
-        return failure(TransportError::kFailedPrecondition);
-    impl_->ids = impl_->servant->getJointIds().value_or(std::vector<std::string>{});
-    if (impl_->deviceId.empty() || !validDeviceJoints(impl_->ids))
-        return failure(TransportError::kInvalidArgument);
+        return failure(TransportError::kProtocol);
+    if (impl_->deviceId.empty() || !validDeviceJoints(impl_->servant->jointIds()))
+        return failure(TransportError::kProtocol);
     auto opened = impl_->open();
     if (!opened) {
         impl_->close();
         return opened;
     }
     impl_->running.store(true, std::memory_order_release);
-    try {
-        impl_->thread = std::thread([impl = impl_.get()] { impl->serve(); });
-    } catch (...) {
-        impl_->running.store(false, std::memory_order_release);
-        impl_->close();
-        return failure(TransportError::kResourceExhausted);
-    }
     return {};
 }
 
 void JointControlServiceIceoryx2Host::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
-    if (impl_->thread.joinable())
-        impl_->thread.join();
     impl_->close();
 }
 

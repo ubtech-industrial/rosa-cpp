@@ -1,185 +1,163 @@
 #pragma once
 
-#include <chrono>
+#include <stdint.h>
+
 #include <memory>
 #include <string>
 #include <string_view>
 #include <tl/expected.hpp>
 #include <tl/optional.hpp>
+#include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #include "rosa/ErrorHandling.h"
 #include "rosa/StateView.h"
-#include "rosa/direct/Lease.h"
-#include "rosa/direct/Reader.h"
-#include "rosa/direct/Values.h"
-#include "rosa/geometry/direct/Geometry.h"
+#include "rosa/direct/Layout.h"
+#include "rosa/direct/Payload.h"
 #include "rosa/hardware/direct/Common.h"
+#include "rosa/hardware/direct/DirectChannel.h"
+#include "rosa/remote/TransportError.h"
+#include "rosa/spatial/direct/Geometry.h"
 
-// On-board inertial measurement units with measurements kept in
-// transport-owned memory end to end. Same vocabulary as rosa/hardware/Imu.h
-// (the cross-board RPC contract), without depending on it: every call is
-// synchronous, measurements arrive as leases the unit wrote in place, the
-// low-rate values are copied and the status is a StateView.
+// On-board IMUs with zero-copy measurements in transport-owned memory.
+// Same vocabulary as rosa/hardware/Imu.h (the cross-board RPC contract),
+// without depending on it: every call is synchronous, measurements arrive as
+// leases the unit wrote in place, low-rate descriptors are copied, and status
+// is a StateView.
 namespace rosa::hardware::direct {
 
 // Same names and values as in rosa/hardware/Imu.h; checked by the contract tests.
-enum class ImuSensorState {
+enum class ImuError {
+    kImuNotFound = 0,
+};
+inline constexpr std::string_view toString(ImuError value) noexcept {
+    switch (value) {
+    case ImuError::kImuNotFound:
+        return "ImuNotFound";
+    }
+    return {};
+}
+
+enum class ImuState {
     kHealthy = 0,
     kCalibrating = 1,
     kFaulted = 2,
 };
-// Empty for a value that is not an enumerator.
-inline constexpr std::string_view toString(ImuSensorState value) noexcept {
+inline constexpr std::string_view toString(ImuState value) noexcept {
     switch (value) {
-    case ImuSensorState::kHealthy:
+    case ImuState::kHealthy:
         return "Healthy";
-    case ImuSensorState::kCalibrating:
+    case ImuState::kCalibrating:
         return "Calibrating";
-    case ImuSensorState::kFaulted:
+    case ImuState::kFaulted:
         return "Faulted";
     }
     return {};
 }
 
-enum class ImuCalibrationError {
-    kMotionDetected = 0,
-    kDeviceBusy = 1,
-    kHardwareFault = 2,
-    kTimeout = 3,
+enum class ImuCapability {
+    kOrientation = 0,
+    kMagnetometer = 1,
 };
-inline constexpr std::string_view toString(ImuCalibrationError value) noexcept {
+inline constexpr std::string_view toString(ImuCapability value) noexcept {
     switch (value) {
-    case ImuCalibrationError::kMotionDetected:
-        return "MotionDetected";
-    case ImuCalibrationError::kDeviceBusy:
-        return "DeviceBusy";
-    case ImuCalibrationError::kHardwareFault:
-        return "HardwareFault";
-    case ImuCalibrationError::kTimeout:
-        return "Timeout";
+    case ImuCapability::kOrientation:
+        return "Orientation";
+    case ImuCapability::kMagnetometer:
+        return "Magnetometer";
     }
     return {};
 }
 
-// One inertial sample in transport memory, as sensor_msgs/Imu and
-// sensor_msgs/MagneticField (REP 103). Readers get it as `const
-// ImuMeasurement` through a Lease; the unit fills it in place through a Loan.
-// Covariances are row-major 3x3.
-struct ImuMeasurement {
-    SensorId sensorId{};
-    FrameId frameId{};
-    WallTimestamp timestamp{};
-    // m/s², gravity included.
-    ::rosa::geometry::direct::Vector3 linearAcceleration{};
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Covariance3> linearAccelerationCovariance{};
-    // rad/s.
-    ::rosa::geometry::direct::Vector3 angularVelocity{};
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Covariance3> angularVelocityCovariance{};
-    // From on-board fusion, when the unit has it.
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Quaternion> orientation{};
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Covariance3> orientationCovariance{};
-    // Tesla, when the unit has a magnetometer.
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Vector3> magneticField{};
-    ::rosa::direct::InplaceOptional<::rosa::geometry::direct::Covariance3> magneticFieldCovariance{};
-    // Degrees Celsius.
-    ::rosa::direct::InplaceOptional<double> temperature{};
-    // Sensor id set, ids within capacity, optional flags of 0 or 1, every
-    // number finite, and no orientation or magnetic field covariance without
-    // its value.
-    bool valid() const noexcept;
-};
-
-struct ImuDeviceInfo {
-    std::string sensorId{};
+struct ImuDescriptor {
+    std::string imuId{};
+    std::string frameId{};
     ::tl::optional<std::string> vendor{};
     ::tl::optional<std::string> model{};
     double nominalRateHz{};
-    bool supportsOrientation{};
-    bool supportsMagnetometer{};
-    bool supportsTemperature{};
+    std::unordered_set<ImuCapability> supportedCapabilities{};
 };
 
-struct ImuSensorStatus {
-    std::string sensorId{};
-    WallTimestamp timestamp{};
-    ImuSensorState state{};
+struct ImuStatus {
+    std::string imuId{};
+    Uptime sampledAt{};
+    ImuState state{};
 };
 
-// The longest zero-bias calibration a unit is asked for.
-inline constexpr std::chrono::nanoseconds kMaxCalibrationDuration = std::chrono::hours(1);
+// One inertial measurement in transport memory (REP-103 / REP-145).
+struct ImuMeasurement {
+    ImuMeasurement() noexcept {
+    }
+    SensorId imuId{};
+    FrameId frameId{};
+    uint64_t sequence{};
+    Uptime sampledAt{};
+    ::rosa::spatial::direct::Vector3 linearAccelerationMeterPerSecSq{};
+    ::rosa::spatial::direct::Vector3 angularVelocityRadPerSec{};
+    ::rosa::direct::InlineOptional<::rosa::spatial::direct::Quaternion> orientation{};
+    ::rosa::direct::InlineOptional<::rosa::spatial::direct::Vector3> magneticFieldTesla{};
 
-using ImuFailure = Failure<TransportError>;
-using CalibrateResult = ::tl::expected<void, Failure<ImuCalibrationError, TransportError>>;
-// The status changes rarely and is copied: snapshot() is the latest value
-// (stale with the reason while the unit is unreachable), observe() follows
-// changes.
-using ImuSensorStatusView = ::rosa::StateView<ImuSensorStatus, ::rosa::Issue<TransportError>>;
+    // imuId set, frameId valid, non-negative sampledAt, all numbers finite,
+    // and optional flags well formed.
+    bool valid() const noexcept;
+};
 
-// Every IMU on the board. Thread-safe. Readers and leases stay valid after the
-// service is destroyed.
-//
-// An empty or overlong sensor id fails with kInvalidArgument. A unit that is
-// not there makes getDeviceInfo return nullopt and every other call fail with
-// a transport error.
-class ImuSensorService {
+using ImuFailure = ::rosa::ErrorInfo<::rosa::remote::TransportError>;
+using ImuOpFailure = ::rosa::ErrorInfo<::rosa::ErrorSet<ImuError, ::rosa::remote::TransportError>>;
+using ImuStatusView = ::rosa::StateView<ImuStatus, ::rosa::remote::TransportError>;
+
+// The on-board IMUs. Thread-safe. Readers, leases and views stay valid after
+// the service is destroyed.
+class ImuService {
    protected:
-    ImuSensorService() = default;
+    ImuService() = default;
 
    public:
     using FailureType = ImuFailure;
-    ImuSensorService(const ImuSensorService&) = delete;
-    ImuSensorService& operator=(const ImuSensorService&) = delete;
-    ImuSensorService(ImuSensorService&&) = delete;
-    ImuSensorService& operator=(ImuSensorService&&) = delete;
-    virtual ~ImuSensorService() = default;
+    using OpFailureType = ImuOpFailure;
+    ImuService(const ImuService&) = delete;
+    ImuService& operator=(const ImuService&) = delete;
+    ImuService(ImuService&&) = delete;
+    ImuService& operator=(ImuService&&) = delete;
+    virtual ~ImuService() = default;
 
-    virtual ::tl::expected<std::vector<ImuDeviceInfo>, FailureType> listSensors() = 0;
-    virtual ::tl::expected<std::vector<std::string>, FailureType> listSensorIds() = 0;
-    virtual ::tl::expected<::tl::optional<ImuDeviceInfo>, FailureType> getDeviceInfo(std::string_view sensorId) = 0;
-    // Every measurement from now on, in order, read in place.
-    virtual ::tl::expected<::rosa::direct::Reader<ImuMeasurement>, FailureType> subscribeMeasurements(
-        std::string_view sensorId) = 0;
-    // The measurement the unit wrote last, read in place; an empty Lease when
-    // it wrote none since it was served. A proxy learns of the first write
-    // from the status, so a call right after it may still find none.
-    virtual ::tl::expected<::rosa::direct::Lease<ImuMeasurement>, FailureType> getLatestMeasurement(
-        std::string_view sensorId) = 0;
-    // The snapshot is current from the first value the unit publishes.
-    virtual ::tl::expected<ImuSensorStatusView, FailureType> observeStatus(std::string_view sensorId) = 0;
-    // Returns once the calibration ended; the status is Calibrating meanwhile.
-    // kInvalidArgument for a duration that is not positive or above
-    // kMaxCalibrationDuration, kDeviceBusy while another calibration runs,
-    // kHardwareFault while faulted.
-    virtual CalibrateResult calibrateZeroBias(std::string_view sensorId, std::chrono::nanoseconds duration) = 0;
+    virtual ::tl::expected<std::vector<ImuDescriptor>, FailureType> listDescriptors() const = 0;
+    virtual ::tl::expected<::tl::optional<ImuDescriptor>, FailureType> queryDescriptor(
+        std::string_view imuId) const = 0;
+    virtual ::tl::expected<::rosa::hardware::direct::Reader<ImuMeasurement>, OpFailureType> observeMeasurements(
+        std::string_view imuId) const = 0;
+    virtual ::tl::expected<ImuStatusView, OpFailureType> observeStatus(std::string_view imuId) const = 0;
 };
 
-// One unit; the on-board counterpart of ::rosa::hardware::ImuSensor. It holds
-// an ImuSensorService (a proxy, or a servant in the driver's process) and
-// narrows it to one unit: no transport of its own. Thread-safe as far as the
-// service is.
-class ImuSensor final {
+// One IMU; the on-board counterpart of ::rosa::hardware::Imu.
+class Imu final {
    public:
     using FailureType = ImuFailure;
-    // service must not be null.
-    ImuSensor(std::shared_ptr<ImuSensorService> service, std::string sensorId);
-    ImuSensor(const ImuSensor&) = delete;
-    ImuSensor& operator=(const ImuSensor&) = delete;
-    ImuSensor(ImuSensor&&) = delete;
-    ImuSensor& operator=(ImuSensor&&) = delete;
-    ~ImuSensor();
+    using OpFailureType = ImuOpFailure;
+    Imu(std::shared_ptr<ImuService> service, std::string imuId);
+    Imu(const Imu&) = delete;
+    Imu& operator=(const Imu&) = delete;
+    Imu(Imu&&) = delete;
+    Imu& operator=(Imu&&) = delete;
+    ~Imu();
 
-    const std::string& sensorId() const noexcept;
-    ::tl::expected<::rosa::direct::Reader<ImuMeasurement>, FailureType> measurements();
-    // kNotFound when the unit is not there.
-    ::tl::expected<ImuDeviceInfo, FailureType> getDeviceInfo();
-    ::tl::expected<::rosa::direct::Lease<ImuMeasurement>, FailureType> getLatestMeasurement();
-    ::tl::expected<ImuSensorStatusView, FailureType> observeStatus();
-    CalibrateResult calibrateZeroBias(std::chrono::nanoseconds duration);
+    const std::string& imuId() const noexcept;
+    ::tl::expected<::rosa::hardware::direct::Reader<ImuMeasurement>, OpFailureType> measurements() const;
+    ::tl::expected<ImuStatusView, OpFailureType> status() const;
+    ::tl::expected<ImuDescriptor, OpFailureType> queryDescriptor() const;
 
    private:
-    const std::shared_ptr<ImuSensorService> service_;
-    const std::string sensorId_;
+    const std::shared_ptr<ImuService> service_;
+    const std::string imuId_;
 };
 
 } // namespace rosa::hardware::direct
+
+namespace rosa::direct {
+template <>
+struct LayoutTraits<::rosa::hardware::direct::ImuMeasurement> {
+    static constexpr uint64_t id = 0x524f534100150004ULL;
+};
+} // namespace rosa::direct
+static_assert(std::is_trivially_copyable_v<::rosa::hardware::direct::ImuMeasurement>);

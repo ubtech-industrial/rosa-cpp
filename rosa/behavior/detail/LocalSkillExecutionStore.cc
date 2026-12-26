@@ -7,13 +7,14 @@ namespace rosa::behavior::detail {
 
 tl::expected<void, LocalExecutionStoreError> LocalSkillExecutionStore::insert(
     SkillExecution execution, std::shared_ptr<Skill> skill, std::shared_ptr<::rosa::behavior::SkillContext> context,
-    std::shared_ptr<void> instanceLease) {
+    std::shared_ptr<void> instanceLease, bool restoring) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto executionId = execution.id;
+    const auto executionId = execution.executionId;
+    const auto initialPublic = restoring ? SkillExecutionState::kRestoring : SkillExecutionState::kStarting;
+    const auto initialLocal = restoring ? LocalExecutionState::kRestoring : LocalExecutionState::kStarting;
     const auto [it, inserted] = records_.emplace(
-        executionId, Record{std::move(execution), std::move(skill), std::move(context), SkillState::kPending,
-                            std::move(instanceLease), LocalExecutionState::kStarting, true, tl::nullopt, false,
-                            LocalExecutionState::kStarting});
+        executionId, Record{std::move(execution), std::move(skill), std::move(context), initialPublic,
+                            std::move(instanceLease), initialLocal, true, tl::nullopt, false, initialLocal});
     if (!inserted)
         return tl::make_unexpected(LocalExecutionStoreError::kAlreadyExists);
     return {};
@@ -50,7 +51,7 @@ std::vector<std::string> LocalSkillExecutionStore::executionIds() const {
 }
 
 bool LocalSkillExecutionStore::setState(const std::string& executionId, LocalExecutionState state,
-                                        SkillState publicState) {
+                                        SkillExecutionState publicState) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = records_.find(executionId);
     if (it == records_.end() || it->second.terminalClaimed) {
@@ -62,49 +63,61 @@ bool LocalSkillExecutionStore::setState(const std::string& executionId, LocalExe
     return true;
 }
 
-bool LocalSkillExecutionStore::setEStopState(const std::string& executionId, SkillState publicState) {
-    if (publicState != SkillState::kPaused && publicState != SkillState::kStopped)
+bool LocalSkillExecutionStore::setEStopState(const std::string& executionId, SkillExecutionState publicState) {
+    if (publicState != SkillExecutionState::kPaused && publicState != SkillExecutionState::kStopped)
         return false;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = records_.find(executionId);
     if (it == records_.end() || it->second.terminalClaimed)
         return false;
     const auto targetLocalState =
-        publicState == SkillState::kPaused ? LocalExecutionState::kPaused : LocalExecutionState::kStopped;
+        publicState == SkillExecutionState::kPaused ? LocalExecutionState::kPaused : LocalExecutionState::kStopped;
     if (it->second.localState == targetLocalState && it->second.publicState == publicState)
         return true;
-    if (it->second.localState != LocalExecutionState::kRunning)
+    if (it->second.localState == LocalExecutionState::kTerminal ||
+        it->second.localState == LocalExecutionState::kStopped)
         return false;
     it->second.publicState = publicState;
     it->second.localState = targetLocalState;
+    it->second.startInProgress = false;
     return true;
 }
 
 bool LocalSkillExecutionStore::finishRestore(const std::string& executionId) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = records_.find(executionId);
-    if (it == records_.end() || it->second.terminalClaimed || !it->second.execution.checkpoint ||
-        !transitionSkillState(it->second.publicState, SkillState::kPaused))
+    if (it == records_.end() || !it->second.execution.checkpoint)
+        return false;
+    it->second.startInProgress = false;
+    if (it->second.pendingTerminalState) {
+        if (!transitionSkillState(it->second.publicState, *it->second.pendingTerminalState))
+            return false;
+        it->second.localState = LocalExecutionState::kTerminal;
+        records_.erase(it);
+        return true;
+    }
+    if (it->second.terminalClaimed || !transitionSkillState(it->second.publicState, SkillExecutionState::kPaused))
         return false;
     it->second.localState = LocalExecutionState::kPaused;
-    it->second.startInProgress = false;
     return true;
 }
 
 bool LocalSkillExecutionStore::finishStart(const std::string& executionId) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = records_.find(executionId);
-    if (it == records_.end() || !it->second.startInProgress ||
-        !transitionSkillState(it->second.publicState, SkillState::kRunning))
+    if (it == records_.end() || !it->second.startInProgress)
         return false;
     it->second.startInProgress = false;
-    it->second.localState = LocalExecutionState::kRunning;
     if (it->second.pendingTerminalState) {
         if (!transitionSkillState(it->second.publicState, *it->second.pendingTerminalState))
             return false;
         it->second.localState = LocalExecutionState::kTerminal;
         records_.erase(it);
+        return true;
     }
+    if (!transitionSkillState(it->second.publicState, SkillExecutionState::kRunning))
+        return false;
+    it->second.localState = LocalExecutionState::kRunning;
     return true;
 }
 
@@ -116,6 +129,7 @@ tl::expected<void, LocalExecutionStoreError> LocalSkillExecutionStore::claimTerm
     if (it == records_.end())
         return tl::make_unexpected(LocalExecutionStoreError::kNotFound);
     if (it->second.terminalClaimed || it->second.localState == LocalExecutionState::kTerminal ||
+        it->second.localState == LocalExecutionState::kStopped ||
         (it->second.localState == LocalExecutionState::kStopping && !allowStopping))
         return tl::make_unexpected(LocalExecutionStoreError::kAlreadyTerminal);
     it->second.claimedFromState = it->second.localState;
@@ -135,7 +149,7 @@ bool LocalSkillExecutionStore::releaseTerminalClaim(const std::string& execution
 }
 
 tl::expected<void, LocalExecutionStoreError> LocalSkillExecutionStore::completeTerminal(const std::string& executionId,
-                                                                                        SkillState state) {
+                                                                                        SkillExecutionState state) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = records_.find(executionId);
     if (it == records_.end())

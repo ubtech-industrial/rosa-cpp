@@ -3,16 +3,33 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tl/expected.hpp>
+#include <tl/optional.hpp>
 
 #include "rosa/behavior/detail/LocalSkillExecutionStore.h"
 #include "rosa/behavior/detail/SkillExecutionContextImpl.h"
 #include "rosa/behavior/detail/SkillFactoryRegistry.h"
-#include "rosa/behavior/detail/SkillHost.h"
+#include "rosa/behavior/detail/SkillHostGateway.h"
 #include "rosa/behavior/detail/SkillLifecycleExecutor.h"
 
 namespace rosa::behavior::detail {
 
-class SkillHostImpl final : public SkillHost {
+enum class LocalSkillHostError {
+    kInvalidSession = 0,
+    kSkillNotHosted = 1,
+    kConcurrencyLimitReached = 2,
+    kAlreadyExists = 3,
+    kExecutionNotFound = 4,
+    kInvalidState = 5,
+    kHookFailed = 6,
+};
+
+struct LocalSkillHostFailure {
+    LocalSkillHostError code{LocalSkillHostError::kHookFailed};
+    std::string message;
+};
+
+class SkillHostImpl final {
    public:
     SkillHostImpl(SkillFactoryRegistry& factories, LocalSkillExecutionStore& store, SkillExecutionReporter& reporter,
                   ChildSkillClient& childClient, std::function<std::string()> sessionProvider,
@@ -21,38 +38,31 @@ class SkillHostImpl final : public SkillHost {
                       contextDecorator = {},
                   std::function<void(const std::string&)> terminalReleaseCallback = {});
 
-    async::task<
-        tl::expected<void, rosa::Failure<SkillHostSessionError, StartSkillExecutionError, rosa::TransportError>>>
-    startExecution(std::string sessionId, SkillExecution execution) override;
-    async::task<
-        tl::expected<void, rosa::Failure<RestoreSkillExecutionError, SkillHostSessionError, rosa::TransportError>>>
-    restoreExecution(std::string sessionId, SkillExecution execution) override;
-    async::task<tl::expected<std::chrono::duration<int64_t, std::nano>,
-                             rosa::Failure<ControlSkillExecutionError, SkillHostSessionError, rosa::TransportError>>>
-    pauseExecution(std::string sessionId, std::string executionId) override;
-    async::task<
-        tl::expected<void, rosa::Failure<ControlSkillExecutionError, SkillHostSessionError, rosa::TransportError>>>
-    resumeExecution(std::string sessionId, std::string executionId) override;
-    async::task<tl::expected<std::chrono::duration<int64_t, std::nano>,
-                             rosa::Failure<ControlSkillExecutionError, SkillHostSessionError, rosa::TransportError>>>
-    stopExecution(std::string sessionId, std::string executionId) override;
-    async::task<
-        tl::expected<void, rosa::Failure<ControlSkillExecutionError, SkillHostSessionError, rosa::TransportError>>>
-    notifyEStop(std::string sessionId, std::string executionId, rosa::behavior::EStopAction action) override;
+    tl::expected<void, LocalSkillHostFailure> startExecution(std::string sessionId, SkillExecution execution);
+    tl::expected<SkillResumeReadiness, LocalSkillHostFailure> restoreExecution(std::string sessionId,
+                                                                               SkillExecution execution);
+    tl::expected<void, LocalSkillHostFailure> pauseExecution(std::string sessionId, std::string executionId,
+                                                             SkillPauseBoundary boundary);
+    tl::expected<void, LocalSkillHostFailure> resumeExecution(std::string sessionId, std::string executionId);
+    tl::expected<void, LocalSkillHostFailure> stopExecution(std::string sessionId, std::string executionId,
+                                                            SkillStopMode mode);
+    tl::expected<tl::optional<SkillResumeReadiness>, LocalSkillHostFailure> notifyEStop(std::string sessionId,
+                                                                                        std::string executionId,
+                                                                                        SkillEStopOutcome outcome);
+    bool abortExecution(const std::string& sessionId, const std::string& executionId) noexcept;
 
-    // Local safety entry point.  It is intentionally not part of the
-    // generated remote SkillHost contract.
-    void eStop(bool pausedOrStopped = false) noexcept;
-    bool eStopExecution(const std::string& executionId, bool pausedOrStopped) noexcept;
-    bool setEStopState(const std::string& executionId, SkillState state) noexcept;
+    // Dispatch one downward command received on SkillHostGateway::observeCommands
+    // and send the matching ack* / reportHookFailed callback.
+    void handleCommand(const SkillHostCommand& command);
+
+    // Local safety entry points.
+    void eStop(SkillEStopOutcome outcome = SkillEStopOutcome::kStopped) noexcept;
+    tl::expected<tl::optional<SkillResumeReadiness>, LocalSkillHostFailure> eStopExecution(
+        const std::string& executionId, SkillEStopOutcome outcome) noexcept;
+    bool setEStopState(const std::string& executionId, SkillExecutionState state) noexcept;
 
    private:
-    using StartError = rosa::Failure<SkillHostSessionError, StartSkillExecutionError, rosa::TransportError>;
-    using ControlError = rosa::Failure<ControlSkillExecutionError, SkillHostSessionError, rosa::TransportError>;
-
     bool validSession(const std::string& sessionId) const;
-    static StartError startError(StartSkillExecutionError reason, std::string message = {});
-    static ControlError controlError(ControlSkillExecutionError reason, std::string message = {});
 
     SkillFactoryRegistry& factories_;
     LocalSkillExecutionStore& store_;

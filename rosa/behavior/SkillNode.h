@@ -25,7 +25,7 @@ class SkillNode final : public BT::StatefulActionNode {
    public:
     using InstructionBuilder = std::function<tl::expected<rosa::behavior::JsonDocument, std::string>(const SkillNode&)>;
     using ContextProvider = std::function<rosa::behavior::SkillContext*()>;
-    using UpdateHandler = std::function<void(const SkillNode&, const rosa::behavior::SkillStatus&)>;
+    using UpdateHandler = std::function<void(const SkillNode&, const rosa::behavior::SkillExecutionStatus&)>;
 
     SkillNode(const std::string& name, const BT::NodeConfig& config, InstructionBuilder instructionBuilder,
               ContextProvider contextProvider, UpdateHandler updateHandler);
@@ -43,7 +43,7 @@ class SkillNode final : public BT::StatefulActionNode {
     const tl::optional<rosa::behavior::JsonDocument>& instruction() const;
     tl::optional<std::string> lastError() const;
 
-    void onChildUpdate(const rosa::behavior::SkillStatus& update) const;
+    void onChildUpdate(const rosa::behavior::SkillExecutionStatus& update) const;
     void setUpdateError(std::string error) const;
 
    private:
@@ -52,6 +52,7 @@ class SkillNode final : public BT::StatefulActionNode {
     void onHalted() override;
     BT::NodeStatus nodeStatus() const;
     void clearChild(const std::string& childExecutionId);
+    BT::NodeStatus startChildExecution();
 
     rosa::behavior::SkillRef skillRef_;
     std::string nodeId_;
@@ -66,8 +67,9 @@ class SkillNode final : public BT::StatefulActionNode {
     mutable std::mutex mutex_;
     rosa::behavior::SkillContext* context_{nullptr};
     std::string childExecutionId_;
-    mutable rosa::behavior::SkillState childStatus_{rosa::behavior::SkillState::kPending};
+    mutable rosa::behavior::SkillExecutionState childStatus_{rosa::behavior::SkillExecutionState::kStarting};
     bool childStarted_{false};
+    bool childStartDeferred_{false};
     bool halting_{false};
     mutable tl::optional<std::string> lastError_;
 };

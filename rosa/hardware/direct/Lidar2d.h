@@ -1,28 +1,29 @@
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
+#include <chrono>
 #include <gsl/span>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <tl/expected.hpp>
 #include <tl/optional.hpp>
+#include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #include "rosa/ErrorHandling.h"
 #include "rosa/StateView.h"
-#include "rosa/direct/Lease.h"
-#include "rosa/direct/Reader.h"
-#include "rosa/direct/Values.h"
+#include "rosa/direct/Layout.h"
+#include "rosa/direct/Payload.h"
 #include "rosa/hardware/direct/Common.h"
+#include "rosa/hardware/direct/DirectChannel.h"
+#include "rosa/remote/TransportError.h"
 
-// On-board 2D laser scanners with scans kept in transport-owned memory end to
-// end. Same vocabulary as rosa/hardware/Lidar2d.h (the cross-board RPC
-// contract), without depending on it: every call is synchronous, scans arrive
-// as leases the scanner wrote in place, the low-rate values are copied and the
-// status is a StateView.
+// On-board 2D lidars with scans kept in transport-owned memory end to end.
+// Same vocabulary as rosa/hardware/Lidar2d.h (the cross-board RPC contract),
+// without depending on it.
 namespace rosa::hardware::direct {
 
 namespace detail {
@@ -30,37 +31,28 @@ class LaserScanBinder;
 } // namespace detail
 
 // Same names and values as in rosa/hardware/Lidar2d.h; checked by the contract tests.
-enum class ScanControlError {
-    kAlreadyScanning = 0,
-    kDeviceBusy = 1,
-    kHardwareFault = 2,
+enum class Lidar2DError {
+    kLidar2DNotFound = 0,
+    kUnsupportedCapability = 1,
+    kInvalidParameters = 2,
+    kParameterOutOfRange = 3,
+    kHardwareFault = 4,
+    kUnknown = 5,
 };
-// Empty for a value that is not an enumerator.
-inline constexpr std::string_view toString(ScanControlError value) noexcept {
+inline constexpr std::string_view toString(Lidar2DError value) noexcept {
     switch (value) {
-    case ScanControlError::kAlreadyScanning:
-        return "AlreadyScanning";
-    case ScanControlError::kDeviceBusy:
-        return "DeviceBusy";
-    case ScanControlError::kHardwareFault:
+    case Lidar2DError::kLidar2DNotFound:
+        return "Lidar2DNotFound";
+    case Lidar2DError::kUnsupportedCapability:
+        return "UnsupportedCapability";
+    case Lidar2DError::kInvalidParameters:
+        return "InvalidParameters";
+    case Lidar2DError::kParameterOutOfRange:
+        return "ParameterOutOfRange";
+    case Lidar2DError::kHardwareFault:
         return "HardwareFault";
-    }
-    return {};
-}
-
-enum class ScanFrequencyError {
-    kFrequencyOutOfRange = 0,
-    kDeviceBusy = 1,
-    kHardwareFault = 2,
-};
-inline constexpr std::string_view toString(ScanFrequencyError value) noexcept {
-    switch (value) {
-    case ScanFrequencyError::kFrequencyOutOfRange:
-        return "FrequencyOutOfRange";
-    case ScanFrequencyError::kDeviceBusy:
-        return "DeviceBusy";
-    case ScanFrequencyError::kHardwareFault:
-        return "HardwareFault";
+    case Lidar2DError::kUnknown:
+        return "Unknown";
     }
     return {};
 }
@@ -82,46 +74,77 @@ inline constexpr std::string_view toString(Lidar2DState value) noexcept {
     return {};
 }
 
-// One planar scan in transport memory, as sensor_msgs/LaserScan; radians,
-// meters and seconds. Readers get it as `const LaserScan` through a Lease, so
-// its ranges are read-only; the scanner gets a mutable scan through a Loan and
-// fills it in place. ranges() and intensities() are bound by the transport
-// and cannot be re-pointed. Not copyable: a copy would still point into
-// shared memory. Keep or share a scan by moving its Lease (or a shared_ptr to
-// it); copy the fields and the spans out to own it.
+enum class Lidar2DCapability {
+    kIntensity = 0,
+    kFrequencyConfig = 1,
+};
+inline constexpr std::string_view toString(Lidar2DCapability value) noexcept {
+    switch (value) {
+    case Lidar2DCapability::kIntensity:
+        return "Intensity";
+    case Lidar2DCapability::kFrequencyConfig:
+        return "FrequencyConfig";
+    }
+    return {};
+}
+
+struct Lidar2DDescriptor {
+    std::string lidarId{};
+    std::string frameId{};
+    ::tl::optional<std::string> vendor{};
+    ::tl::optional<std::string> model{};
+    double minFrequencyHz{};
+    double maxFrequencyHz{};
+    double minRangeMeter{};
+    double maxRangeMeter{};
+    double minAngleRad{};
+    double maxAngleRad{};
+    std::unordered_set<Lidar2DCapability> supportedCapabilities{};
+};
+
+struct Lidar2DStatus {
+    std::string lidarId{};
+    Uptime sampledAt{};
+    Lidar2DState state{};
+    ::tl::optional<double> currentFrequencyHz{};
+};
+
+// One planar 2D laser scan in transport memory (ROS REP-103 and REP-117).
+// Readers get `const LaserScan` through a Lease; the driver fills ranges and
+// intensities in place through a Loan. Non-finite REP-117 sentinels (-Inf,
+// +Inf, NaN) are valid in rangesMeter().
 struct LaserScan {
-    SensorId sensorId{};
+    SensorId lidarId{};
     FrameId frameId{};
-    // Of the first ray.
-    WallTimestamp timestamp{};
-    double angleMin{};
-    double angleMax{};
-    double angleIncrement{};
-    double timeIncrement{};
-    double scanTime{};
-    double rangeMin{};
-    double rangeMax{};
+    uint64_t sequence{};
+    Uptime sampledAt{};
+    double startAngleRad{};
+    double endAngleRad{};
+    double angleIncrementRad{};
+    std::chrono::nanoseconds rayTimeIncrement{};
+    std::chrono::nanoseconds scanDuration{};
+    double minRangeMeter{};
+    double maxRangeMeter{};
 
     LaserScan() = default;
-    LaserScan(const LaserScan&) = delete;
-    LaserScan& operator=(const LaserScan&) = delete;
+    LaserScan(const LaserScan&) = default;
+    LaserScan& operator=(const LaserScan&) = default;
+    LaserScan(LaserScan&&) noexcept = default;
+    LaserScan& operator=(LaserScan&&) noexcept = default;
 
-    // Values outside [rangeMin, rangeMax], including inf and NaN, are invalid returns.
-    gsl::span<const float> ranges() const noexcept {
+    gsl::span<const float> rangesMeter() const noexcept {
         return ranges_;
     }
-    gsl::span<float> ranges() noexcept {
+    gsl::span<float> rangesMeter() noexcept {
         return ranges_;
     }
-    // As many as ranges, or none when the scanner does not measure intensity.
+    // Empty when Lidar2DCapability::kIntensity is unsupported.
     gsl::span<const float> intensities() const noexcept {
         return intensities_;
     }
     gsl::span<float> intensities() noexcept {
         return intensities_;
     }
-    // Sensor id set, ids within capacity, at least one range, intensities
-    // empty or as many as ranges, every field finite and rangeMin <= rangeMax.
     bool valid() const noexcept;
 
    private:
@@ -130,104 +153,62 @@ struct LaserScan {
     gsl::span<float> intensities_{};
 };
 
-struct Lidar2DDeviceInfo {
-    std::string sensorId{};
-    ::tl::optional<std::string> vendor{};
-    ::tl::optional<std::string> model{};
-    // Hz.
-    double minFrequency{};
-    double maxFrequency{};
-    // Meters.
-    double minRange{};
-    double maxRange{};
-    bool supportsIntensity{};
-};
+using Lidar2DFailure = ::rosa::ErrorInfo<::rosa::remote::TransportError>;
+using Lidar2DOpFailure = ::rosa::ErrorInfo<::rosa::ErrorSet<Lidar2DError, ::rosa::remote::TransportError>>;
+using Lidar2DResult = ::tl::expected<void, Lidar2DOpFailure>;
+using Lidar2DStatusView = ::rosa::StateView<Lidar2DStatus, ::rosa::remote::TransportError>;
 
-struct Lidar2DStatus {
-    std::string sensorId{};
-    WallTimestamp timestamp{};
-    Lidar2DState state{};
-    // Hz, as the scanner measures it.
-    double currentFrequency{};
-    ::tl::optional<double> motorRpm{};
-};
-
-using Lidar2DFailure = Failure<TransportError>;
-using ScanControlResult = ::tl::expected<void, Failure<ScanControlError, TransportError>>;
-using ScanFrequencyResult = ::tl::expected<void, Failure<ScanFrequencyError, TransportError>>;
-// The status changes rarely and is copied: snapshot() is the latest value
-// (stale with the reason while the scanner is unreachable), observe() follows
-// changes.
-using Lidar2DStatusView = ::rosa::StateView<Lidar2DStatus, ::rosa::Issue<TransportError>>;
-
-// Every 2D laser scanner on the board. Thread-safe; the calls that act on a
-// scanner are serialized per scanner. Readers and leases stay valid after the
-// service is destroyed.
-//
-// An empty or overlong sensor id fails with kInvalidArgument. A scanner that
-// is not there makes getDeviceInfo return nullopt and every other call fail
-// with a transport error.
-class Lidar2DSensorService {
+// The on-board 2D lidars. Thread-safe. Readers, leases and views stay valid
+// after the service is destroyed.
+class Lidar2DService {
    protected:
-    Lidar2DSensorService() = default;
+    Lidar2DService() = default;
 
    public:
     using FailureType = Lidar2DFailure;
-    Lidar2DSensorService(const Lidar2DSensorService&) = delete;
-    Lidar2DSensorService& operator=(const Lidar2DSensorService&) = delete;
-    Lidar2DSensorService(Lidar2DSensorService&&) = delete;
-    Lidar2DSensorService& operator=(Lidar2DSensorService&&) = delete;
-    virtual ~Lidar2DSensorService() = default;
+    using OpFailureType = Lidar2DOpFailure;
+    Lidar2DService(const Lidar2DService&) = delete;
+    Lidar2DService& operator=(const Lidar2DService&) = delete;
+    Lidar2DService(Lidar2DService&&) = delete;
+    Lidar2DService& operator=(Lidar2DService&&) = delete;
+    virtual ~Lidar2DService() = default;
 
-    virtual ::tl::expected<std::vector<Lidar2DDeviceInfo>, FailureType> listSensors() = 0;
-    virtual ::tl::expected<std::vector<std::string>, FailureType> listSensorIds() = 0;
-    virtual ::tl::expected<::tl::optional<Lidar2DDeviceInfo>, FailureType> getDeviceInfo(std::string_view sensorId) = 0;
-    // kHardwareFault while faulted; stopScanning clears the fault.
-    virtual ScanControlResult startScanning(std::string_view sensorId) = 0;
-    // Succeeds without reaching the scanner when it is in standby.
-    virtual ::tl::expected<void, FailureType> stopScanning(std::string_view sensorId) = 0;
-    // Also while scanning. kFrequencyOutOfRange outside the device's range or
-    // for a value that is not finite.
-    virtual ScanFrequencyResult setScanFrequency(std::string_view sensorId, double frequencyHz) = 0;
-    // The scan the scanner wrote last, read in place; an empty Lease when it
-    // wrote none since it was served. A proxy learns of the first write from
-    // the status, so a call right after it may still find none.
-    virtual ::tl::expected<::rosa::direct::Lease<LaserScan>, FailureType> getLatestScan(std::string_view sensorId) = 0;
-    // Every scan from now on, in order, read in place.
-    virtual ::tl::expected<::rosa::direct::Reader<LaserScan>, FailureType> subscribeScans(
-        std::string_view sensorId) = 0;
-    // The snapshot is current from the first value the scanner publishes.
-    virtual ::tl::expected<Lidar2DStatusView, FailureType> observeStatus(std::string_view sensorId) = 0;
+    virtual ::tl::expected<std::vector<Lidar2DDescriptor>, FailureType> listDescriptors() const = 0;
+    virtual ::tl::expected<::tl::optional<Lidar2DDescriptor>, FailureType> queryDescriptor(
+        std::string_view lidarId) const = 0;
+    virtual ::tl::expected<::rosa::hardware::direct::Reader<LaserScan>, OpFailureType> observeScans(
+        std::string_view lidarId) const = 0;
+    virtual ::tl::expected<Lidar2DStatusView, OpFailureType> observeStatus(std::string_view lidarId) const = 0;
+    virtual Lidar2DResult setScanFrequency(std::string_view lidarId, double frequencyHz) = 0;
 };
 
-// One scanner; the on-board counterpart of ::rosa::hardware::Lidar2DSensor.
-// It holds a Lidar2DSensorService (a proxy, or a servant in the driver's
-// process) and narrows it to one scanner: no transport of its own. Thread-safe
-// as far as the service is.
-class Lidar2DSensor final {
+// One 2D lidar; the on-board counterpart of ::rosa::hardware::Lidar2D.
+class Lidar2D final {
    public:
     using FailureType = Lidar2DFailure;
-    // service must not be null.
-    Lidar2DSensor(std::shared_ptr<Lidar2DSensorService> service, std::string sensorId);
-    Lidar2DSensor(const Lidar2DSensor&) = delete;
-    Lidar2DSensor& operator=(const Lidar2DSensor&) = delete;
-    Lidar2DSensor(Lidar2DSensor&&) = delete;
-    Lidar2DSensor& operator=(Lidar2DSensor&&) = delete;
-    ~Lidar2DSensor();
+    using OpFailureType = Lidar2DOpFailure;
+    Lidar2D(std::shared_ptr<Lidar2DService> service, std::string lidarId);
+    Lidar2D(const Lidar2D&) = delete;
+    Lidar2D& operator=(const Lidar2D&) = delete;
+    Lidar2D(Lidar2D&&) = delete;
+    Lidar2D& operator=(Lidar2D&&) = delete;
+    ~Lidar2D();
 
-    const std::string& sensorId() const noexcept;
-    ::tl::expected<::rosa::direct::Reader<LaserScan>, FailureType> scans();
-    // kNotFound when the scanner is not there.
-    ::tl::expected<Lidar2DDeviceInfo, FailureType> getDeviceInfo();
-    ScanControlResult startScanning();
-    ::tl::expected<void, FailureType> stopScanning();
-    ScanFrequencyResult setScanFrequency(double frequencyHz);
-    ::tl::expected<::rosa::direct::Lease<LaserScan>, FailureType> getLatestScan();
-    ::tl::expected<Lidar2DStatusView, FailureType> observeStatus();
+    const std::string& lidarId() const noexcept;
+    ::tl::expected<::rosa::hardware::direct::Reader<LaserScan>, OpFailureType> scans() const;
+    ::tl::expected<Lidar2DStatusView, OpFailureType> status() const;
+    ::tl::expected<Lidar2DDescriptor, OpFailureType> queryDescriptor() const;
+    Lidar2DResult setScanFrequency(double frequencyHz);
 
    private:
-    const std::shared_ptr<Lidar2DSensorService> service_;
-    const std::string sensorId_;
+    const std::shared_ptr<Lidar2DService> service_;
+    const std::string lidarId_;
 };
 
 } // namespace rosa::hardware::direct
+
+namespace rosa::direct {
+template <>
+struct IsReadView<::rosa::hardware::direct::LaserScan> : std::true_type {};
+} // namespace rosa::direct
+static_assert(std::is_trivially_copyable_v<::rosa::hardware::direct::LaserScan>);

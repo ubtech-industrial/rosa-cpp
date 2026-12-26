@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package rosa.robot.proto;
+
+enum RobotState {
+  ROBOT_STATE_STARTING = 0;
+  ROBOT_STATE_IDLE = 1;
+  ROBOT_STATE_RUNNING = 2;
+  ROBOT_STATE_MANUAL_CONTROL = 3;
+  ROBOT_STATE_REMOTE_TELEOPERATION = 4;
+  ROBOT_STATE_PAUSED = 5;
+  ROBOT_STATE_RECOVERING = 6;
+  ROBOT_STATE_EMERGENCY_STOPPED = 7;
+  ROBOT_STATE_RETURNING_TO_CHARGE = 8;
+  ROBOT_STATE_CHARGING = 9;
+  ROBOT_STATE_UPGRADING = 10;
+  ROBOT_STATE_SHUTTING_DOWN = 11;
+  ROBOT_STATE_SHUTDOWN = 12;
+}
+
+message GetRobotStateRequest {}
+message GetRobotStateResponse { RobotState state = 1; }
+message SubscribeRobotStateRequest {}
+message RobotStateNotification { RobotState state = 1; }
+
+service RobotStateSource {
+  rpc GetCurrentState(GetRobotStateRequest) returns (GetRobotStateResponse);
+  rpc SubscribeState(SubscribeRobotStateRequest) returns (stream RobotStateNotification);
+}

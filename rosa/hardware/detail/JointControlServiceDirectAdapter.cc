@@ -1,8 +1,9 @@
 #include "rosa/hardware/detail/JointControlServiceDirectAdapter.h"
 
 #include <rosa/context/detail/AsyncEndpointAdapter.h>
-#include <rosa/detail/RemoteStateSource.h>
+#include <rosa/hardware/detail/StatePublisher.h>
 
+#include <algorithm>
 #include <chrono>
 #include <gsl/span>
 #include <memory>
@@ -14,22 +15,23 @@
 namespace rosa::hardware::detail {
 namespace {
 
-// The MCU powers all servo drives on enable/disable; this can take much
-// longer than the default low-rate request reply timeout.
 constexpr auto kEnableReplyTimeout = ::std::chrono::seconds(5);
 
-template <typename DomainReason, typename DirectReason>
-::rosa::Failure<DomainReason, ::rosa::TransportError> mapFailure(
-    const ::rosa::Failure<DirectReason, ::rosa::TransportError>& failure) {
-    return failure.visit([&failure](auto reason) -> ::rosa::Failure<DomainReason, ::rosa::TransportError> {
-        using Reason = decltype(reason);
-        if constexpr (::std::is_same_v<Reason, ::rosa::TransportError>) {
-            return ::rosa::Failure<DomainReason, ::rosa::TransportError>(reason, failure.code(), failure.message());
-        } else {
-            return ::rosa::Failure<DomainReason, ::rosa::TransportError>(static_cast<DomainReason>(reason),
-                                                                         failure.code(), failure.message());
-        }
-    });
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
+using OpError = ::rosa::ErrorSet<::rosa::hardware::JointControlError, TransportError>;
+using OpFailure = ::rosa::ErrorInfo<OpError>;
+
+OpFailure mapFailure(const ::rosa::hardware::direct::JointControlFailure& failure) {
+    if (const auto reason = failure.getIf<::rosa::hardware::direct::JointControlError>())
+        return OpFailure(static_cast<::rosa::hardware::JointControlError>(*reason), failure.code(), failure.message());
+    const auto transport = failure.getIf<TransportError>();
+    return OpFailure(transport ? *transport : TransportError::kUnknown, failure.code(), failure.message());
+}
+
+OpFailure widenTransport(const TransportFailure& failure) {
+    const auto transport = failure.getIf<TransportError>();
+    return OpFailure(transport ? *transport : TransportError::kUnknown, failure.code(), failure.message());
 }
 
 ::std::vector<::std::string_view> views(const ::std::vector<::std::string>& ids) {
@@ -40,77 +42,64 @@ template <typename DomainReason, typename DirectReason>
     return result;
 }
 
-::rosa::hardware::JointStatusGroup copyStatuses(const ::rosa::hardware::direct::JointStatusGroup& direct,
-                                                const ::std::vector<::std::string>& ids) {
-    ::rosa::hardware::JointStatusGroup result;
+::rosa::hardware::JointDescriptor mapJointDescriptor(const ::rosa::hardware::direct::JointDescriptor& src) {
+    ::rosa::hardware::JointDescriptor dst;
+    dst.jointId = src.jointId;
+    dst.jointType = static_cast<::rosa::hardware::JointType>(src.jointType);
+    for (auto mode : src.supportedControlModes)
+        dst.supportedControlModes.insert(static_cast<::rosa::hardware::JointControlMode>(mode));
+    if (src.positionLimits)
+        dst.positionLimits =
+            ::rosa::hardware::JointPositionLimits{src.positionLimits->minPosition, src.positionLimits->maxPosition};
+    dst.maxVelocity = src.maxVelocity;
+    dst.maxEffort = src.maxEffort;
+    return dst;
+}
+
+::rosa::hardware::JointGroupDescriptor mapGroupDescriptor(const ::rosa::hardware::direct::JointGroupDescriptor& src) {
+    ::rosa::hardware::JointGroupDescriptor dst;
+    dst.groupId = src.groupId;
+    dst.defaultWatchdogTimeout = src.defaultWatchdogTimeout;
+    dst.joints.reserve(src.joints.size());
+    for (const auto& j : src.joints)
+        dst.joints.push_back(mapJointDescriptor(j));
+    return dst;
+}
+
+::rosa::hardware::JointStatesSnapshot copyStates(const ::rosa::hardware::direct::JointStates& direct) {
+    ::rosa::hardware::JointStatesSnapshot result;
     result.sequence = direct.sequence;
-    result.timestamp = direct.timestamp;
-    const auto append = [&result](const ::rosa::hardware::direct::JointStatus& status) {
-        result.statuses.push_back(
-            {::std::string(status.jointId.view()), status.enabled, status.moving, status.estop, status.fault});
-    };
-    if (ids.empty()) {
-        for (const auto& status : direct.statuses)
-            append(status);
-    } else {
-        for (const auto& id : ids) {
-            if (const auto* status = direct.find(id))
-                append(*status);
-        }
+    result.sampledAt = ::rosa::Uptime(::std::max<int64_t>(0, direct.sampledAt.time_since_epoch().count()));
+    result.joints.reserve(direct.joints.size());
+    for (const auto& state : direct.joints) {
+        ::rosa::hardware::JointState item;
+        item.jointId = ::std::string(state.jointId.view());
+        item.driveState = static_cast<::rosa::hardware::JointDriveState>(state.driveState);
+        item.moving = state.moving;
+        if (state.activeControlMode.hasValue())
+            item.activeControlMode = static_cast<::rosa::hardware::JointControlMode>(state.activeControlMode.value());
+        item.homingState = static_cast<::rosa::hardware::JointHomingState>(state.homingState);
+        item.position = state.position;
+        item.velocity = state.velocity.toOptional();
+        item.effort = state.effort.toOptional();
+        result.joints.push_back(::std::move(item));
     }
     return result;
 }
 
-::rosa::hardware::JointStateGroup copyStates(const ::rosa::hardware::direct::JointStates& direct) {
-    ::rosa::hardware::JointStateGroup result;
-    result.sequence = direct.sequence;
-    result.timestamp = direct.timestamp;
-    result.states.reserve(direct.states.size());
-    for (const auto& state : direct.states) {
-        result.states.push_back({::std::string(state.jointId.view()), state.position, state.velocity.toOptional(),
-                                 state.effort.toOptional()});
-    }
-    return result;
-}
-
-using StatusValue = ::rosa::hardware::JointStatusGroup;
-using StateValue = ::rosa::hardware::JointStateGroup;
-using StreamIssue = ::rosa::Issue<::rosa::TransportError>;
-
-template <typename Value>
-struct StreamState {
-    ::rosa::detail::RemoteStateSource<Value, StreamIssue> source;
-};
-
-struct StatusState final : StreamState<StatusValue> {
-    ::rosa::hardware::direct::JointStatusView direct;
-    ::rosa::Subscription subscription;
-};
-
-struct StatesState final : StreamState<StateValue> {
-    ::rosa::direct::Reader<::rosa::hardware::direct::JointStates> reader;
-    ::rosa::direct::Listener listener;
+struct StatesState {
+    ::rosa::hardware::detail::StatePublisher<::rosa::hardware::JointStatesSnapshot, OpError> source;
+    ::rosa::hardware::direct::Reader<::rosa::hardware::direct::JointStates> reader;
+    ::rosa::hardware::direct::Listener listener;
 
     ~StatesState() {
         listener.cancel();
     }
 };
 
-StreamIssue issue(const ::rosa::Failure<::rosa::TransportError>& failure) {
-    const auto reason = failure.getIf<::rosa::TransportError>();
-    return StreamIssue(reason ? reason->get() : ::rosa::TransportError::kUnknown, failure.code(), failure.message());
-}
-
-template <typename Value>
-::rosa::StateView<Value, StreamIssue> unavailable(const ::rosa::Failure<::rosa::TransportError>& failure) {
-    auto state = ::std::make_shared<StreamState<Value>>();
-    state->source.onSessionSubscribers([weak = ::std::weak_ptr<StreamState<Value>>(state),
-                                        failureIssue = issue(failure)](::std::size_t count, uint64_t token) {
-        if (count > 0) {
-            if (auto locked = weak.lock())
-                locked->source.publish(::rosa::StateSnapshot<Value, StreamIssue>::unavailable(failureIssue), token);
-        }
-    });
+::rosa::StateView<::rosa::hardware::JointStatesSnapshot, OpError> unavailableStates(const OpFailure& failure) {
+    auto state = ::std::make_shared<StatesState>();
+    state->source.invalidate(failure);
     return state->source.view(state);
 }
 
@@ -121,15 +110,73 @@ JointControlServiceDirectAdapter::JointControlServiceDirectAdapter(
     : direct_(::std::move(direct)) {
 }
 
-::async::task<::tl::expected<::std::vector<::std::string>, ::rosa::Failure<::rosa::TransportError>>>
-JointControlServiceDirectAdapter::getJointIds() {
+::async::task<::tl::expected<::std::vector<::rosa::hardware::JointDescriptor>, TransportFailure>>
+JointControlServiceDirectAdapter::listJointDescriptors() const {
+    using Result = ::tl::expected<::std::vector<::rosa::hardware::JointDescriptor>, TransportFailure>;
     return ::rosa::context::detail::invokeBlocking(
-        direct_, [](::rosa::hardware::direct::JointControlService& service) { return service.getJointIds(); });
+        direct_, [](const ::rosa::hardware::direct::JointControlService& service) -> Result {
+            auto res = service.listJointDescriptors();
+            if (!res)
+                return ::tl::make_unexpected(res.error());
+            ::std::vector<::rosa::hardware::JointDescriptor> out;
+            out.reserve(res->size());
+            for (const auto& j : *res)
+                out.push_back(mapJointDescriptor(j));
+            return out;
+        });
 }
 
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::EnableJointError, ::rosa::TransportError>>>
-JointControlServiceDirectAdapter::enable(::std::vector<::std::string> jointIds) {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::EnableJointError, ::rosa::TransportError>>;
+::async::task<::tl::expected<::tl::optional<::rosa::hardware::JointDescriptor>, TransportFailure>>
+JointControlServiceDirectAdapter::queryJointDescriptor(::rosa::hardware::JointId jointId) const {
+    using Result = ::tl::expected<::tl::optional<::rosa::hardware::JointDescriptor>, TransportFailure>;
+    return ::rosa::context::detail::invokeBlocking(
+        direct_,
+        [jointId = ::std::move(jointId)](const ::rosa::hardware::direct::JointControlService& service) -> Result {
+            auto res = service.queryJointDescriptor(jointId);
+            if (!res)
+                return ::tl::make_unexpected(res.error());
+            ::tl::optional<::rosa::hardware::JointDescriptor> out;
+            if (*res)
+                out = mapJointDescriptor(**res);
+            return out;
+        });
+}
+
+::async::task<::tl::expected<::std::vector<::rosa::hardware::JointGroupDescriptor>, TransportFailure>>
+JointControlServiceDirectAdapter::listGroupDescriptors() const {
+    using Result = ::tl::expected<::std::vector<::rosa::hardware::JointGroupDescriptor>, TransportFailure>;
+    return ::rosa::context::detail::invokeBlocking(
+        direct_, [](const ::rosa::hardware::direct::JointControlService& service) -> Result {
+            auto res = service.listGroupDescriptors();
+            if (!res)
+                return ::tl::make_unexpected(res.error());
+            ::std::vector<::rosa::hardware::JointGroupDescriptor> out;
+            out.reserve(res->size());
+            for (const auto& g : *res)
+                out.push_back(mapGroupDescriptor(g));
+            return out;
+        });
+}
+
+::async::task<::tl::expected<::tl::optional<::rosa::hardware::JointGroupDescriptor>, TransportFailure>>
+JointControlServiceDirectAdapter::queryGroupDescriptor(::rosa::hardware::JointGroupId groupId) const {
+    using Result = ::tl::expected<::tl::optional<::rosa::hardware::JointGroupDescriptor>, TransportFailure>;
+    return ::rosa::context::detail::invokeBlocking(
+        direct_,
+        [groupId = ::std::move(groupId)](const ::rosa::hardware::direct::JointControlService& service) -> Result {
+            auto res = service.queryGroupDescriptor(groupId);
+            if (!res)
+                return ::tl::make_unexpected(res.error());
+            ::tl::optional<::rosa::hardware::JointGroupDescriptor> out;
+            if (*res)
+                out = mapGroupDescriptor(**res);
+            return out;
+        });
+}
+
+::async::task<::tl::expected<void, OpFailure>> JointControlServiceDirectAdapter::enable(
+    ::std::vector<::rosa::hardware::JointId> jointIds) {
+    using Result = ::tl::expected<void, OpFailure>;
     return ::rosa::context::detail::invokeBlocking(
         direct_, [jointIds = ::std::move(jointIds)](::rosa::hardware::direct::JointControlService& service) -> Result {
             if (jointIds.empty())
@@ -137,122 +184,94 @@ JointControlServiceDirectAdapter::enable(::std::vector<::std::string> jointIds) 
             const auto ids = views(jointIds);
             auto result = service.enable(ids, kEnableReplyTimeout);
             if (!result)
-                return ::tl::make_unexpected(mapFailure<::rosa::hardware::EnableJointError>(result.error()));
+                return ::tl::make_unexpected(mapFailure(result.error()));
             return {};
         });
 }
 
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> JointControlServiceDirectAdapter::disable(
-    ::std::vector<::std::string> jointIds) {
+::async::task<::tl::expected<void, OpFailure>> JointControlServiceDirectAdapter::disable(
+    ::std::vector<::rosa::hardware::JointId> jointIds) {
+    using Result = ::tl::expected<void, OpFailure>;
     return ::rosa::context::detail::invokeBlocking(
-        direct_, [jointIds = ::std::move(jointIds)](::rosa::hardware::direct::JointControlService& service) {
+        direct_, [jointIds = ::std::move(jointIds)](::rosa::hardware::direct::JointControlService& service) -> Result {
             if (jointIds.empty())
-                return ::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>{};
+                return {};
             const auto ids = views(jointIds);
-            return service.disable(ids, kEnableReplyTimeout);
+            auto result = service.disable(ids, kEnableReplyTimeout);
+            if (!result)
+                return ::tl::make_unexpected(mapFailure(result.error()));
+            return {};
         });
 }
 
-::rosa::StateView<StatusValue, StreamIssue> JointControlServiceDirectAdapter::observeStatuses(
-    ::std::vector<::std::string> jointIds) {
-    const auto ids = views(jointIds);
-    auto opened = direct_->observeStatuses(ids);
-    if (!opened)
-        return unavailable<StatusValue>(opened.error());
-    auto state = ::std::make_shared<StatusState>();
-    state->direct = ::std::move(*opened);
-    const auto publish = [weak = ::std::weak_ptr<StatusState>(state), ids = ::std::move(jointIds)](
-                             const ::rosa::hardware::direct::JointStatusView::Snapshot& snapshot, uint64_t token) {
-        if (auto locked = weak.lock()) {
-            if (snapshot.isCurrent()) {
-                locked->source.publish(
-                    ::rosa::StateSnapshot<StatusValue, StreamIssue>::current(copyStatuses(snapshot.current(), ids)),
-                    token);
-            } else if (snapshot.isStale()) {
-                locked->source.publish(
-                    ::rosa::StateSnapshot<StatusValue, StreamIssue>::stale(
-                        copyStatuses(snapshot.staleValue().last(), ids), snapshot.staleValue().issue),
-                    token);
-            } else {
-                locked->source.publish(
-                    ::rosa::StateSnapshot<StatusValue, StreamIssue>::unavailable(snapshot.unavailableValue().issue),
-                    token);
-            }
-        }
-    };
-    state->source.onSessionSubscribers(
-        [weak = ::std::weak_ptr<StatusState>(state), publish](::std::size_t count, uint64_t token) {
-            if (count > 0) {
-                if (auto locked = weak.lock()) {
-                    if (auto snapshot = locked->direct.snapshot())
-                        publish(*snapshot, token);
-                }
-            }
+::async::task<::tl::expected<void, OpFailure>> JointControlServiceDirectAdapter::stopControlled(
+    ::std::vector<::rosa::hardware::JointId> jointIds) {
+    using Result = ::tl::expected<void, OpFailure>;
+    return ::rosa::context::detail::invokeBlocking(
+        direct_, [jointIds = ::std::move(jointIds)](::rosa::hardware::direct::JointControlService& service) -> Result {
+            if (jointIds.empty())
+                return {};
+            const auto ids = views(jointIds);
+            auto result = service.stopControlled(ids, kEnableReplyTimeout);
+            if (!result)
+                return ::tl::make_unexpected(mapFailure(result.error()));
+            return {};
         });
-    state->subscription = state->direct.observe(
-        [weak = ::std::weak_ptr<StatusState>(state), publish](const auto& snapshot) {
-            if (auto locked = weak.lock())
-                publish(snapshot, locked->source.session());
-        },
-        [] {});
-    return state->source.view(state);
 }
 
-::rosa::StateView<StateValue, StreamIssue> JointControlServiceDirectAdapter::observeStates(
-    ::std::vector<::std::string> jointIds) {
+::rosa::StateView<::rosa::hardware::JointStatesSnapshot, OpError> JointControlServiceDirectAdapter::observeJointStates(
+    ::std::vector<::rosa::hardware::JointId> jointIds) const {
     const auto ids = views(jointIds);
-    auto opened = direct_->observeStates(ids);
+    auto opened = direct_->observeJointStates(ids);
     if (!opened)
-        return unavailable<StateValue>(opened.error());
+        return unavailableStates(mapFailure(opened.error()));
     auto state = ::std::make_shared<StatesState>();
     state->reader = ::std::move(*opened);
     auto listened = state->reader.listen(
         [weak =
              ::std::weak_ptr<StatesState>(state)](::rosa::direct::Lease<::rosa::hardware::direct::JointStates> sample) {
             if (auto locked = weak.lock()) {
-                locked->source.publish(::rosa::StateSnapshot<StateValue, StreamIssue>::current(copyStates(*sample)),
-                                       locked->source.session());
+                locked->source.publish(::rosa::StateSnapshot<::rosa::hardware::JointStatesSnapshot, OpError>::current(
+                    copyStates(*sample)));
             }
         },
-        [weak = ::std::weak_ptr<StatesState>(state)](const ::rosa::Failure<::rosa::TransportError>& failure) {
+        [weak = ::std::weak_ptr<StatesState>(state)](const TransportFailure& failure) {
             if (auto locked = weak.lock())
-                locked->source.issue(issue(failure), locked->source.session());
+                locked->source.reportFault(widenTransport(failure));
         });
     if (!listened)
-        return unavailable<StateValue>(listened.error());
+        return unavailableStates(widenTransport(listened.error()));
     state->listener = ::std::move(*listened);
     return state->source.view(state);
 }
 
-::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::SetJointTargetError, ::rosa::TransportError>>>
-JointControlServiceDirectAdapter::setTargets(::std::vector<::rosa::hardware::JointTarget> targets) {
-    using Result = ::tl::expected<void, ::rosa::Failure<::rosa::hardware::SetJointTargetError, ::rosa::TransportError>>;
+::async::task<::tl::expected<void, OpFailure>> JointControlServiceDirectAdapter::setTargets(
+    ::std::vector<::rosa::hardware::JointTarget> targets, ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout) {
+    using Result = ::tl::expected<void, OpFailure>;
     return ::rosa::context::detail::invokeBlocking(
-        direct_, [targets = ::std::move(targets)](::rosa::hardware::direct::JointControlService& service) -> Result {
+        direct_,
+        [targets = ::std::move(targets),
+         watchdogTimeout](::rosa::hardware::direct::JointControlService& service) -> Result {
             if (targets.empty())
                 return {};
-            if (targets.size() > ::rosa::hardware::direct::kMaxJoints) {
-                return ::tl::make_unexpected(
-                    ::rosa::Failure<::rosa::hardware::SetJointTargetError, ::rosa::TransportError>(
-                        ::rosa::hardware::SetJointTargetError::kInvalidTarget));
-            }
+            if (targets.size() > ::rosa::hardware::direct::kMaxJoints)
+                return ::tl::make_unexpected(OpFailure(::rosa::hardware::JointControlError::kInvalidTarget));
             ::std::vector<::rosa::hardware::direct::JointTarget> converted;
             converted.reserve(targets.size());
             for (const auto& target : targets) {
                 ::rosa::hardware::direct::JointTarget value;
-                if (!value.jointId.assign(target.jointId)) {
-                    return ::tl::make_unexpected(
-                        ::rosa::Failure<::rosa::hardware::SetJointTargetError, ::rosa::TransportError>(
-                            ::rosa::hardware::SetJointTargetError::kInvalidTarget));
-                }
+                if (!value.jointId.tryAssign(target.jointId))
+                    return ::tl::make_unexpected(OpFailure(::rosa::hardware::JointControlError::kInvalidTarget));
+                value.mode = static_cast<::rosa::hardware::direct::JointControlMode>(target.mode);
                 value.position = target.position;
                 value.velocity = target.velocity;
                 value.effort = target.effort;
                 converted.push_back(value);
             }
-            auto result = service.setTargets(gsl::span<const ::rosa::hardware::direct::JointTarget>(converted));
+            auto result =
+                service.setTargets(gsl::span<const ::rosa::hardware::direct::JointTarget>(converted), watchdogTimeout);
             if (!result)
-                return ::tl::make_unexpected(mapFailure<::rosa::hardware::SetJointTargetError>(result.error()));
+                return ::tl::make_unexpected(mapFailure(result.error()));
             return {};
         });
 }

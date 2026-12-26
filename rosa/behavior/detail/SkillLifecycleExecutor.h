@@ -3,6 +3,7 @@
 #include <chrono>
 #include <string>
 #include <tl/expected.hpp>
+#include <tl/optional.hpp>
 
 #include "rosa/behavior/detail/LocalSkillExecutionStore.h"
 
@@ -14,23 +15,29 @@ enum class SkillLifecycleError {
     kUserCallbackFailed = 2,
 };
 
+struct SkillLifecycleFailure {
+    SkillLifecycleError code{SkillLifecycleError::kUserCallbackFailed};
+    std::string message;
+};
+
 class SkillLifecycleExecutor final {
    public:
     explicit SkillLifecycleExecutor(LocalSkillExecutionStore& store) : store_(store) {
     }
 
-    tl::expected<void, SkillLifecycleError> start(const std::string& executionId,
-                                                  ::rosa::behavior::SkillContext& context,
-                                                  tl::optional<::rosa::behavior::JsonDocument> instruction);
-    tl::expected<void, SkillLifecycleError> restore(const std::string& executionId,
+    tl::expected<void, SkillLifecycleFailure> start(const std::string& executionId,
                                                     ::rosa::behavior::SkillContext& context,
-                                                    tl::optional<::rosa::behavior::JsonDocument> instruction,
-                                                    ::rosa::behavior::JsonDocument checkpoint);
-    tl::expected<std::chrono::duration<int64_t, std::nano>, SkillLifecycleError> pause(const std::string& executionId);
-    tl::expected<void, SkillLifecycleError> resume(const std::string& executionId);
-    tl::expected<std::chrono::duration<int64_t, std::nano>, SkillLifecycleError> stop(const std::string& executionId);
-    bool setEStopState(const std::string& executionId, SkillState state) noexcept;
-    bool eStop(const std::string& executionId, bool pausedOrStopped) noexcept;
+                                                    tl::optional<::rosa::behavior::JsonDocument> instruction);
+    tl::expected<SkillResumeReadiness, SkillLifecycleFailure> restore(
+        const std::string& executionId, ::rosa::behavior::SkillContext& context,
+        tl::optional<::rosa::behavior::JsonDocument> instruction, ::rosa::behavior::JsonDocument checkpoint);
+    tl::expected<void, SkillLifecycleFailure> pause(const std::string& executionId, SkillPauseBoundary boundary);
+    tl::expected<void, SkillLifecycleFailure> resume(const std::string& executionId);
+    tl::expected<void, SkillLifecycleFailure> stop(const std::string& executionId, SkillStopMode mode);
+    bool setEStopState(const std::string& executionId, SkillExecutionState state) noexcept;
+    tl::expected<tl::optional<SkillResumeReadiness>, SkillLifecycleFailure> eStop(const std::string& executionId,
+                                                                                  SkillEStopOutcome outcome) noexcept;
+    bool abort(const std::string& executionId) noexcept;
 
    private:
     LocalSkillExecutionStore& store_;

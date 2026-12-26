@@ -31,7 +31,7 @@ enum class RegisterError {
     kInternal,
 };
 
-using RegisterFailure = ::rosa::Failure<RegisterError>;
+using RegisterFailure = ::rosa::ErrorInfo<RegisterError>;
 
 inline constexpr bool isIdentityConflict(RegisterError error) noexcept {
     return error == RegisterError::kIdentityConflictActiveRegistration ||

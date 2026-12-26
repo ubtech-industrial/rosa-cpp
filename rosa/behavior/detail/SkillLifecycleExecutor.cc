@@ -6,141 +6,207 @@
 
 namespace rosa::behavior::detail {
 
-tl::expected<void, SkillLifecycleError> SkillLifecycleExecutor::start(
+tl::expected<void, SkillLifecycleFailure> SkillLifecycleExecutor::start(
     const std::string& executionId, ::rosa::behavior::SkillContext& context,
     tl::optional<::rosa::behavior::JsonDocument> instruction) {
     const auto record = store_.snapshot(executionId);
     if (!record)
-        return tl::make_unexpected(SkillLifecycleError::kNotFound);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not found"});
     try {
         record->skill->hostStart(context, std::move(instruction));
-        if (!store_.finishStart(executionId))
-            return tl::make_unexpected(SkillLifecycleError::kInvalidState);
+        if (!store_.finishStart(executionId)) {
+            const auto after = store_.snapshot(executionId);
+            if (!after || after->localState == LocalExecutionState::kPaused ||
+                after->localState == LocalExecutionState::kStopping ||
+                after->localState == LocalExecutionState::kStopped ||
+                after->localState == LocalExecutionState::kTerminal)
+                return {};
+            return tl::make_unexpected(
+                SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid state finishing start"});
+        }
         return {};
-    } catch (const std::exception&) {
-        store_.setState(executionId, LocalExecutionState::kTerminal, SkillState::kFailed);
+    } catch (const std::exception& error) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
         store_.erase(executionId);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
     } catch (...) {
-        store_.setState(executionId, LocalExecutionState::kTerminal, SkillState::kFailed);
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
         store_.erase(executionId);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onStart threw unknown exception"});
     }
 }
 
-tl::expected<void, SkillLifecycleError> SkillLifecycleExecutor::restore(
+tl::expected<SkillResumeReadiness, SkillLifecycleFailure> SkillLifecycleExecutor::restore(
     const std::string& executionId, ::rosa::behavior::SkillContext& context,
     tl::optional<::rosa::behavior::JsonDocument> instruction, ::rosa::behavior::JsonDocument checkpoint) {
     const auto record = store_.snapshot(executionId);
     if (!record)
-        return tl::make_unexpected(SkillLifecycleError::kNotFound);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not found"});
     try {
-        record->skill->hostRestore(context, std::move(instruction), std::move(checkpoint));
-        if (!store_.finishRestore(executionId))
-            return tl::make_unexpected(SkillLifecycleError::kInvalidState);
+        const auto readiness = record->skill->hostRestore(context, std::move(instruction), std::move(checkpoint));
+        if (!store_.finishRestore(executionId)) {
+            const auto after = store_.snapshot(executionId);
+            if (!after || after->localState == LocalExecutionState::kPaused ||
+                after->localState == LocalExecutionState::kStopping ||
+                after->localState == LocalExecutionState::kStopped ||
+                after->localState == LocalExecutionState::kTerminal)
+                return readiness;
+            return tl::make_unexpected(
+                SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid state finishing restore"});
+        }
+        return readiness;
+    } catch (const std::exception& error) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+        store_.erase(executionId);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
+    } catch (...) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+        store_.erase(executionId);
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onRestore threw unknown exception"});
+    }
+}
+
+tl::expected<void, SkillLifecycleFailure> SkillLifecycleExecutor::pause(const std::string& executionId,
+                                                                        SkillPauseBoundary boundary) {
+    const auto record = store_.snapshot(executionId);
+    if (!record)
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not found"});
+    const bool allowedSource =
+        record->localState == LocalExecutionState::kRunning || record->localState == LocalExecutionState::kPausing ||
+        (record->localState == LocalExecutionState::kPaused && boundary == SkillPauseBoundary::kWorkUnit);
+    if (!allowedSource || !store_.setState(executionId, LocalExecutionState::kPausing, SkillExecutionState::kPausing))
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid pause state"});
+    try {
+        record->skill->hostPause(*record->context, boundary);
         return {};
-    } catch (const std::exception&) {
-        store_.setState(executionId, LocalExecutionState::kTerminal, SkillState::kFailed);
+    } catch (const std::exception& error) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
         store_.erase(executionId);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
     } catch (...) {
-        store_.setState(executionId, LocalExecutionState::kTerminal, SkillState::kFailed);
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
         store_.erase(executionId);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onPause threw unknown exception"});
     }
 }
 
-tl::expected<std::chrono::duration<int64_t, std::nano>, SkillLifecycleError> SkillLifecycleExecutor::pause(
-    const std::string& executionId) {
+tl::expected<void, SkillLifecycleFailure> SkillLifecycleExecutor::resume(const std::string& executionId) {
     const auto record = store_.snapshot(executionId);
     if (!record)
-        return tl::make_unexpected(SkillLifecycleError::kNotFound);
-    if (record->localState != LocalExecutionState::kRunning ||
-        !store_.setState(executionId, LocalExecutionState::kPausing, SkillState::kPausing))
-        return tl::make_unexpected(SkillLifecycleError::kInvalidState);
-    try {
-        return record->skill->hostPause(*record->context);
-    } catch (...) {
-        store_.setState(executionId, LocalExecutionState::kPausing, SkillState::kFailed);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
-    }
-}
-
-tl::expected<void, SkillLifecycleError> SkillLifecycleExecutor::resume(const std::string& executionId) {
-    const auto record = store_.snapshot(executionId);
-    if (!record)
-        return tl::make_unexpected(SkillLifecycleError::kNotFound);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not found"});
     if (record->localState != LocalExecutionState::kPaused ||
-        !store_.setState(executionId, LocalExecutionState::kResuming, SkillState::kResuming))
-        return tl::make_unexpected(SkillLifecycleError::kInvalidState);
+        !store_.setState(executionId, LocalExecutionState::kResuming, SkillExecutionState::kResuming))
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid resume state"});
     try {
         record->skill->hostResume(*record->context);
-        if (!store_.setState(executionId, LocalExecutionState::kRunning, SkillState::kRunning))
-            return tl::make_unexpected(SkillLifecycleError::kInvalidState);
+        if (!store_.setState(executionId, LocalExecutionState::kRunning, SkillExecutionState::kRunning)) {
+            // Skill may have synchronously reported a terminal state or been preempted by E-Stop/Stop during onResume.
+            const auto after = store_.snapshot(executionId);
+            if (!after || after->localState == LocalExecutionState::kPaused ||
+                after->localState == LocalExecutionState::kStopping ||
+                after->localState == LocalExecutionState::kStopped ||
+                after->localState == LocalExecutionState::kTerminal)
+                return {};
+            return tl::make_unexpected(
+                SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid state after onResume"});
+        }
         return {};
+    } catch (const std::exception& error) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+        store_.erase(executionId);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
     } catch (...) {
-        store_.setState(executionId, LocalExecutionState::kResuming, SkillState::kFailed);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+        store_.erase(executionId);
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onResume threw unknown exception"});
     }
 }
 
-tl::expected<std::chrono::duration<int64_t, std::nano>, SkillLifecycleError> SkillLifecycleExecutor::stop(
-    const std::string& executionId) {
+tl::expected<void, SkillLifecycleFailure> SkillLifecycleExecutor::stop(const std::string& executionId,
+                                                                       SkillStopMode mode) {
     const auto record = store_.snapshot(executionId);
     if (!record)
-        return tl::make_unexpected(SkillLifecycleError::kNotFound);
-    if (record->localState == LocalExecutionState::kStopping)
-        return SkillDuration::max(); // Already stopping; never invoke onStop twice.
-    if (record->publicState == SkillState::kFailed) {
-        // The scheduler may request runtime cleanup after it has already made
-        // the failure terminal. Invoke the hook without changing that state.
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not found"});
+    if (record->publicState == SkillExecutionState::kFailed) {
         try {
-            return record->skill->hostStop(*record->context);
+            record->skill->hostStop(*record->context, mode);
+            return {};
+        } catch (const std::exception& error) {
+            return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
         } catch (...) {
-            return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+            return tl::make_unexpected(
+                SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onStop threw unknown exception"});
         }
     }
-    // Stop is the safety fallback for a pause/resume operation that cannot
-    // complete. The Host may still be transitional when that fallback runs.
-    if ((record->localState != LocalExecutionState::kStarting && record->localState != LocalExecutionState::kRunning &&
-         record->localState != LocalExecutionState::kPaused && record->localState != LocalExecutionState::kPausing &&
-         record->localState != LocalExecutionState::kResuming) ||
-        !store_.setState(executionId, LocalExecutionState::kStopping, SkillState::kStopping))
-        return tl::make_unexpected(SkillLifecycleError::kInvalidState);
+    const bool allowedSource =
+        record->localState == LocalExecutionState::kStarting || record->localState == LocalExecutionState::kRestoring ||
+        record->localState == LocalExecutionState::kRunning || record->localState == LocalExecutionState::kPaused ||
+        record->localState == LocalExecutionState::kPausing || record->localState == LocalExecutionState::kResuming ||
+        record->localState == LocalExecutionState::kStopping;
+    if (!allowedSource || !store_.setState(executionId, LocalExecutionState::kStopping, SkillExecutionState::kStopping))
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "invalid stop state"});
     try {
-        return record->skill->hostStop(*record->context);
-    } catch (...) {
-        store_.setState(executionId, LocalExecutionState::kTerminal, SkillState::kFailed);
+        record->skill->hostStop(*record->context, mode);
+        return {};
+    } catch (const std::exception& error) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
         store_.erase(executionId);
-        return tl::make_unexpected(SkillLifecycleError::kUserCallbackFailed);
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
+    } catch (...) {
+        store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+        store_.erase(executionId);
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onStop threw unknown exception"});
     }
 }
 
-bool SkillLifecycleExecutor::setEStopState(const std::string& executionId, SkillState state) noexcept {
+bool SkillLifecycleExecutor::setEStopState(const std::string& executionId, SkillExecutionState state) noexcept {
     return store_.setEStopState(executionId, state);
 }
 
-bool SkillLifecycleExecutor::eStop(const std::string& executionId, bool pausedOrStopped) noexcept {
+tl::expected<tl::optional<SkillResumeReadiness>, SkillLifecycleFailure> SkillLifecycleExecutor::eStop(
+    const std::string& executionId, SkillEStopOutcome outcome) noexcept {
     const auto record = store_.snapshot(executionId);
-    if (!record || record->localState == LocalExecutionState::kTerminal)
-        return false;
-    bool callbackSucceeded = true;
+    if (!record || record->localState == LocalExecutionState::kTerminal ||
+        record->localState == LocalExecutionState::kStopped)
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kNotFound, "execution not active"});
+    const auto targetState =
+        outcome == SkillEStopOutcome::kPaused ? SkillExecutionState::kPaused : SkillExecutionState::kStopped;
+    if (!setEStopState(executionId, targetState))
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kInvalidState, "eStop state sync failed"});
+    tl::optional<SkillResumeReadiness> readiness;
     try {
-        record->skill->hostEStop(*record->context, pausedOrStopped);
+        readiness = record->skill->hostEStop(*record->context, outcome);
+    } catch (const std::exception& error) {
+        if (outcome == SkillEStopOutcome::kStopped)
+            store_.erase(executionId);
+        else {
+            store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+            store_.erase(executionId);
+        }
+        return tl::make_unexpected(SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, error.what()});
     } catch (...) {
-        // Emergency-stop dispatch must continue to the remaining executions.
-        // The concrete Skill owns the safe fallback for its own hardware.
-        callbackSucceeded = false;
+        if (outcome == SkillEStopOutcome::kStopped)
+            store_.erase(executionId);
+        else {
+            store_.setState(executionId, LocalExecutionState::kTerminal, SkillExecutionState::kFailed);
+            store_.erase(executionId);
+        }
+        return tl::make_unexpected(
+            SkillLifecycleFailure{SkillLifecycleError::kUserCallbackFailed, "onEStop threw unknown exception"});
     }
-    const auto targetState = pausedOrStopped ? SkillState::kPaused : SkillState::kStopped;
-    if (!setEStopState(executionId, targetState) || !callbackSucceeded)
-        return false;
-    // Stopped EStop executions are already terminal at the scheduler: no
-    // subsequent reportStopped handshake will release their local lease.
-    // Keep the snapshot alive through the hook; paused executions stay resumable.
-    if (!pausedOrStopped)
+    if (outcome == SkillEStopOutcome::kStopped)
         store_.erase(executionId);
-    return true;
+    return readiness;
+}
+
+bool SkillLifecycleExecutor::abort(const std::string& executionId) noexcept {
+    return store_.erase(executionId);
 }
 
 } // namespace rosa::behavior::detail

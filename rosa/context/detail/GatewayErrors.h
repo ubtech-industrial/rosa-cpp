@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rosa/ErrorHandling.h>
+#include <rosa/remote/TransportError.h>
 
 #include <cstdint>
 #include <string_view>
@@ -134,49 +135,49 @@ inline constexpr ::std::string_view toString(ServiceGatewayError value) noexcept
 // The transport category a gateway failure is surfaced as. OutcomeUnknown
 // keeps the underlying transport reason when the caller recorded one; the
 // generic mapping below is used when no more specific reason survives.
-inline constexpr ::rosa::TransportError gatewayTransportReason(ServiceGatewayError value) noexcept {
+inline constexpr ::rosa::remote::TransportError gatewayTransportReason(ServiceGatewayError value) noexcept {
     switch (value) {
     case ServiceGatewayError::kNotFound:
-        return ::rosa::TransportError::kNotFound;
+        return ::rosa::remote::TransportError::kPeerFault;
     case ServiceGatewayError::kIdentityConflict:
-        return ::rosa::TransportError::kAlreadyExists;
+        return ::rosa::remote::TransportError::kPeerFault;
     case ServiceGatewayError::kAggregationConflict:
-        return ::rosa::TransportError::kAborted;
+        return ::rosa::remote::TransportError::kPeerFault;
     case ServiceGatewayError::kDeadlineExceeded:
-        return ::rosa::TransportError::kDeadlineExceeded;
+        return ::rosa::remote::TransportError::kTimeout;
     case ServiceGatewayError::kCancelled:
-        return ::rosa::TransportError::kCancelled;
+        return ::rosa::remote::TransportError::kCanceled;
     case ServiceGatewayError::kInvalidSelector:
-        return ::rosa::TransportError::kInvalidArgument;
+        return ::rosa::remote::TransportError::kProtocol;
     case ServiceGatewayError::kUnavailable:
-        return ::rosa::TransportError::kUnavailable;
+        return ::rosa::remote::TransportError::kDisconnected;
     case ServiceGatewayError::kResourceExhausted:
-        return ::rosa::TransportError::kResourceExhausted;
+        return ::rosa::remote::TransportError::kOverloaded;
     case ServiceGatewayError::kOutcomeUnknown:
-        return ::rosa::TransportError::kUnknown;
+        return ::rosa::remote::TransportError::kUnknown;
     case ServiceGatewayError::kInternal:
-        return ::rosa::TransportError::kInternal;
+        return ::rosa::remote::TransportError::kPeerFault;
     case ServiceGatewayError::kShutdown:
-        return ::rosa::TransportError::kUnavailable;
+        return ::rosa::remote::TransportError::kDisconnected;
     case ServiceGatewayError::kMultipleCandidates:
     case ServiceGatewayError::kPartialFailure:
     case ServiceGatewayError::kInvalidEndpoint:
     case ServiceGatewayError::kContractVersionMismatch:
     case ServiceGatewayError::kBindingExpired:
     case ServiceGatewayError::kResourceOwnerMismatch:
-        return ::rosa::TransportError::kFailedPrecondition;
+        return ::rosa::remote::TransportError::kProtocol;
     }
-    return ::rosa::TransportError::kInternal;
+    return ::rosa::remote::TransportError::kPeerFault;
 }
 
-using ServiceGatewayFailure = ::rosa::Failure<ServiceGatewayError>;
+using ServiceGatewayFailure = ::rosa::ErrorInfo<ServiceGatewayError>;
 
 // Resolves the transport reason for a gateway failure from its stored reason.
-inline ::rosa::TransportError gatewayTransportReason(const ServiceGatewayFailure& failure) noexcept {
+inline ::rosa::remote::TransportError gatewayTransportReason(const ServiceGatewayFailure& failure) noexcept {
     if (const auto reason = failure.getIf<ServiceGatewayError>()) {
         return gatewayTransportReason(*reason);
     }
-    return ::rosa::TransportError::kInternal;
+    return ::rosa::remote::TransportError::kPeerFault;
 }
 
 // A non-zero code recorded at construction is authoritative; otherwise the

@@ -10,76 +10,42 @@
 
 namespace rosa::hardware::direct::detail {
 namespace {
-using ::rosa::direct::Lease;
-using ::rosa::direct::Reader;
-
-template <class Result, class Reason>
-tl::unexpected<typename Result::error_type> reject(Reason reason) {
-    return tl::make_unexpected(typename Result::error_type(reason));
-}
-
+using ::rosa::hardware::direct::Reader;
+using TransportError = ::rosa::remote::TransportError;
 using StatusFeed = StateFeed<ChassisStatusWire, ChassisStatus>;
-// The chassis is the only device of its kind; links and feeds use this key.
-const std::string kTheChassis;
 
-// The request path to the chassis; see RequestLinks.
+constexpr std::string_view kSingletonChassis = "chassis";
+
 struct Link : RequestLink {
     std::unique_ptr<RequestClient<DriveRequest, Reply>> drive;
-    std::unique_ptr<RequestClient<NoArguments, Reply>> stop;
-    std::unique_ptr<RequestClient<NoArguments, Reply>> enterFreeDrive;
-    std::unique_ptr<RequestClient<NoArguments, Reply>> park;
-    std::unique_ptr<RequestClient<NoArguments, Reply>> estop;
-    std::unique_ptr<RequestClient<NoArguments, Reply>> resetEstop;
+    std::unique_ptr<RequestClient<NoArguments, Reply>> stopControlled;
+    std::unique_ptr<RequestClient<SetDriveModeRequest, Reply>> setDriveMode;
     std::unique_ptr<RequestClient<ResetOdometryRequest, Reply>> resetOdometry;
 };
+
+ChassisResult mapTransportError(const Chassis::FailureType& error) {
+    return tl::make_unexpected(Chassis::OpFailureType(transportReason(error), error.code(), error.message()));
+}
 } // namespace
 
 struct ChassisIceoryx2Proxy::Impl {
     explicit Impl(ChassisProxyOptions opts)
         : options(opts),
           infos([](std::string_view) { return openIceoryx2ChassisInfo(); },
-                [](const ChassisDeviceInfoWire& wire, std::string_view) {
-                    auto info = fromWire(wire);
-                    return info && validInfo(*info) ? info : tl::nullopt;
-                },
-                opts.replyTimeout),
-          links([](std::string_view, std::string_view leaf) { return chassisName(leaf); }, kChassisRequestsReady,
-                [this](std::string_view) { infos.forget(kTheChassis); }, ::rosa::hardware::kChassisServiceName) {
+                [](const ChassisDescriptorWire& wire, std::string_view) { return fromWire(wire); }, opts.replyTimeout),
+          links([](std::string_view, std::string_view leaf) { return chassisName(leaf); },
+                [this](std::string_view id) { infos.forget(id); }, ::rosa::hardware::kChassisServiceName) {
     }
 
-    template <class Payload, class OnReply>
-    auto request(std::unique_ptr<RequestClient<Payload, Reply>> Link::* client, RpcMethodDescriptor method,
-                 const Payload& payload, OnReply onReply) {
-        return links.request(kTheChassis, client, method, payload, options.replyTimeout, std::move(onReply));
-    }
-
-    // The outcome of a method with domain errors.
-    template <class Result, class Domain, class Payload>
-    Result call(std::unique_ptr<RequestClient<Payload, Reply>> Link::* client, RpcMethodDescriptor method,
-                const Payload& payload) {
-        auto result = request(client, method, payload, [](const Reply& reply) { return resultOf<Domain>(reply); });
-        if (!result)
-            return reject<Result>(transportReason(result.error()));
-        return *result;
-    }
-    // The outcome of a method without domain errors.
-    template <class Payload>
-    Expected<void> call(std::unique_ptr<RequestClient<Payload, Reply>> Link::* client, RpcMethodDescriptor method,
-                        const Payload& payload) {
-        auto result = request(client, method, payload, [](const Reply& reply) { return resultOf(reply); });
-        if (!result)
-            return tl::make_unexpected(result.error());
-        return *result;
-    }
-
-    Expected<std::shared_ptr<StatusFeed>> openStatus() {
-        return openFeed<ChassisStatusWire, ChassisStatus>(
-            openIceoryx2ChassisStatus(), [](const ChassisStatusWire& wire) { return fromWire(wire); },
-            [](const ChassisStatusWire& wire) { return static_cast<int>(wire.odometryWritten); });
+    Expected<std::shared_ptr<StatusFeed>> statusFeed() {
+        return statusFeeds.get(std::string(kSingletonChassis), [] {
+            return openFeed<ChassisStatusWire, ChassisStatus>(
+                openIceoryx2ChassisStatus(), [](const ChassisStatusWire& wire) { return fromWire(wire); });
+        });
     }
 
     const ChassisProxyOptions options;
-    DeviceInfos<ChassisDeviceInfoWire, ChassisDeviceInfo> infos;
+    DeviceInfos<ChassisDescriptorWire, ChassisDescriptor> infos;
     RequestLinks<Link> links;
     SharedFeeds<StatusFeed> statusFeeds;
 };
@@ -89,68 +55,90 @@ ChassisIceoryx2Proxy::ChassisIceoryx2Proxy(ChassisProxyOptions options) : impl_(
 
 ChassisIceoryx2Proxy::~ChassisIceoryx2Proxy() = default;
 
-tl::expected<ChassisDeviceInfo, Chassis::FailureType> ChassisIceoryx2Proxy::getDeviceInfo() {
-    auto info = impl_->infos.read(kTheChassis);
+tl::expected<ChassisDescriptor, Chassis::FailureType> ChassisIceoryx2Proxy::queryDescriptor() const {
+    auto info = impl_->infos.read(kSingletonChassis);
     if (!info)
         return tl::make_unexpected(info.error());
     if (!*info)
-        return transportFailure(TransportError::kUnavailable);
+        return transportFailure(TransportError::kDisconnected);
     return std::move(**info);
 }
 
-DriveResult ChassisIceoryx2Proxy::drive(const ChassisVelocity& velocity,
-                                        tl::optional<std::chrono::nanoseconds> watchdogTimeout) {
-    DriveRequest request;
-    request.velocity = velocity;
+ChassisResult ChassisIceoryx2Proxy::drive(const ::rosa::spatial::direct::Twist2& velocity,
+                                          tl::optional<std::chrono::nanoseconds> watchdogTimeout) {
+    if (!::rosa::spatial::direct::finite(velocity))
+        return tl::make_unexpected(OpFailureType(ChassisError::kInvalidParameters));
+    if (watchdogTimeout && *watchdogTimeout <= std::chrono::nanoseconds::zero())
+        return tl::make_unexpected(OpFailureType(ChassisError::kInvalidParameters));
+    DriveRequest req;
+    req.velocity = velocity;
     if (watchdogTimeout)
-        request.watchdogTimeoutNs = static_cast<int64_t>(watchdogTimeout->count());
-    return impl_->call<DriveResult, DriveError>(&Link::drive, kChassisDrive, request);
+        req.watchdogTimeoutNs = watchdogTimeout->count();
+    auto result = impl_->links.request(kSingletonChassis, &Link::drive, kChassisDrive, req, impl_->options.replyTimeout,
+                                       [](const Reply& reply) { return resultOf<ChassisError>(reply); });
+    if (!result)
+        return mapTransportError(result.error());
+    return *result;
 }
 
-tl::expected<void, Chassis::FailureType> ChassisIceoryx2Proxy::stop() {
-    return impl_->call(&Link::stop, kChassisStop, NoArguments{});
+ChassisResult ChassisIceoryx2Proxy::stopControlled() {
+    auto result = impl_->links.request(kSingletonChassis, &Link::stopControlled, kChassisStopControlled, NoArguments{},
+                                       impl_->options.replyTimeout,
+                                       [](const Reply& reply) { return resultOf<ChassisError>(reply); });
+    if (!result)
+        return mapTransportError(result.error());
+    return *result;
 }
 
-FreeDriveResult ChassisIceoryx2Proxy::enterFreeDrive() {
-    return impl_->call<FreeDriveResult, FreeDriveError>(&Link::enterFreeDrive, kChassisEnterFreeDrive, NoArguments{});
+ChassisResult ChassisIceoryx2Proxy::setDriveMode(ChassisDriveMode mode) {
+    if (!knownEnumerator(mode))
+        return tl::make_unexpected(OpFailureType(ChassisError::kInvalidParameters));
+    auto result = impl_->links.request(kSingletonChassis, &Link::setDriveMode, kChassisSetDriveMode,
+                                       SetDriveModeRequest{mode}, impl_->options.replyTimeout,
+                                       [](const Reply& reply) { return resultOf<ChassisError>(reply); });
+    if (!result)
+        return mapTransportError(result.error());
+    return *result;
 }
 
-ParkResult ChassisIceoryx2Proxy::park() {
-    return impl_->call<ParkResult, ParkError>(&Link::park, kChassisPark, NoArguments{});
+ChassisResult ChassisIceoryx2Proxy::resetOdometry(const tl::optional<::rosa::spatial::direct::Pose2>& newPose) {
+    if (newPose && !::rosa::spatial::direct::finite(*newPose))
+        return tl::make_unexpected(OpFailureType(ChassisError::kInvalidParameters));
+    ResetOdometryRequest req;
+    if (newPose)
+        req = *newPose;
+    auto result = impl_->links.request(kSingletonChassis, &Link::resetOdometry, kChassisResetOdometry, req,
+                                       impl_->options.replyTimeout,
+                                       [](const Reply& reply) { return resultOf<ChassisError>(reply); });
+    if (!result)
+        return mapTransportError(result.error());
+    return *result;
 }
 
-tl::expected<void, Chassis::FailureType> ChassisIceoryx2Proxy::estop() {
-    return impl_->call(&Link::estop, kChassisEstop, NoArguments{});
-}
-
-ResetEstopResult ChassisIceoryx2Proxy::resetEstop() {
-    return impl_->call<ResetEstopResult, ResetEstopError>(&Link::resetEstop, kChassisResetEstop, NoArguments{});
-}
-
-ResetOdometryResult ChassisIceoryx2Proxy::resetOdometry(const tl::optional<::rosa::geometry::direct::Pose>& newPose) {
-    return impl_->call<ResetOdometryResult, ResetOdometryError>(&Link::resetOdometry, kChassisResetOdometry,
-                                                                ResetOdometryRequest(newPose));
-}
-
-tl::expected<ChassisStatusView, Chassis::FailureType> ChassisIceoryx2Proxy::observeStatus() {
-    auto info = impl_->infos.present(kTheChassis);
+tl::expected<ChassisStatusView, Chassis::FailureType> ChassisIceoryx2Proxy::observeStatus() const {
+    auto info = impl_->infos.present(kSingletonChassis);
     if (!info)
         return tl::make_unexpected(info.error());
-    auto feed = impl_->statusFeeds.get(kTheChassis, [&] { return impl_->openStatus(); });
-    if (!feed)
+    auto feed = impl_->statusFeed();
+    if (!feed) {
+        if (transportReason(feed.error()) == TransportError::kDisconnected)
+            impl_->infos.forget(kSingletonChassis);
         return tl::make_unexpected(feed.error());
+    }
     return (*feed)->source.view(*feed);
 }
 
-tl::expected<Reader<Odometry>, Chassis::FailureType> ChassisIceoryx2Proxy::observeOdometry() {
-    return openIceoryx2Odometry();
-}
-
-tl::expected<Lease<Odometry>, Chassis::FailureType> ChassisIceoryx2Proxy::getLatestOdometry() {
-    auto feed = impl_->statusFeeds.keep(kTheChassis, [&] { return impl_->openStatus(); });
-    if (!feed)
-        return tl::make_unexpected(feed.error());
-    return latestSample<Odometry>(**feed, impl_->options.replyTimeout, [] { return openIceoryx2Odometry(); });
+tl::expected<Reader<Odometry>, Chassis::FailureType> ChassisIceoryx2Proxy::observeOdometry() const {
+    auto info = impl_->infos.present(kSingletonChassis);
+    if (!info)
+        return tl::make_unexpected(info.error());
+    auto reader = openIceoryx2Odometry();
+    if (!reader) {
+        if (transportReason(reader.error()) == TransportError::kDisconnected)
+            impl_->infos.forget(kSingletonChassis);
+        return tl::make_unexpected(reader.error());
+    }
+    return std::move(*reader);
 }
 
 } // namespace rosa::hardware::direct::detail

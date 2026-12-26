@@ -2,14 +2,15 @@
 
 #include <rosa/hardware/detail/JointGroupEntity.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
+#include <tl/optional.hpp>
 #include <utility>
 
 namespace rosa::hardware {
 
-// A single-joint client interface. Observation uses the existing one-member
-// group views; setTarget requires target.jointId to match jointId().
+// Single-joint client convenience interface backed by JointControlService.
 class Joint {
    protected:
     Joint() = default;
@@ -19,47 +20,92 @@ class Joint {
     Joint& operator=(const Joint&) = delete;
     virtual ~Joint() = default;
 
-    virtual const ::std::string& jointId() const noexcept = 0;
-    virtual ::async::task<::tl::expected<void, ::rosa::Failure<EnableJointError, ::rosa::TransportError>>> enable() = 0;
-    virtual ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> disable() = 0;
-    virtual ::rosa::StateView<JointStatusGroup, ::rosa::Issue<::rosa::TransportError>> observeStatuses() = 0;
-    virtual ::rosa::StateView<JointStateGroup, ::rosa::Issue<::rosa::TransportError>> observeStates() = 0;
-    virtual ::async::task<::tl::expected<void, ::rosa::Failure<SetJointTargetError, ::rosa::TransportError>>> setTarget(
-        JointTarget target) = 0;
+    virtual JointId jointId() const = 0;
+    virtual ::rosa::StateView<JointStatesSnapshot, ::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>
+    states() const = 0;
+    virtual ::async::task<::tl::expected<
+        JointDescriptor, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    queryDescriptor() const = 0;
+    virtual ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    enable() = 0;
+    virtual ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    disable() = 0;
+    virtual ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    stopControlled() = 0;
+    virtual ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    setTarget(JointTarget target, ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout = ::tl::nullopt) = 0;
 };
 
 } // namespace rosa::hardware
 
 namespace rosa::hardware::detail {
 
-// A single-joint view of one service; construction does not perform discovery.
 class JointEntity final : public ::rosa::hardware::Joint {
    public:
     JointEntity(::std::shared_ptr<JointControlService> service, ::std::string id)
-        : id_(::std::move(id)), group_(::std::move(service), id_, {id_}) {
+        : service_(service), id_(::std::move(id)), group_(::std::move(service), id_, {id_}) {
     }
 
-    const ::std::string& jointId() const noexcept override {
+    JointId jointId() const override {
         return id_;
     }
-    ::async::task<::tl::expected<void, ::rosa::Failure<EnableJointError, ::rosa::TransportError>>> enable() override {
+
+    ::rosa::StateView<JointStatesSnapshot, ::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>> states()
+        const override {
+        return group_.states();
+    }
+
+    ::async::task<::tl::expected<
+        JointDescriptor, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    queryDescriptor() const override {
+        using ServiceResult =
+            ::tl::expected<::tl::optional<JointDescriptor>, ::rosa::ErrorInfo<::rosa::remote::TransportError>>;
+        using EntityFailure = ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>;
+        using EntityResult = ::tl::expected<JointDescriptor, EntityFailure>;
+        return service_->queryJointDescriptor(id_).then([id = id_](ServiceResult result) -> EntityResult {
+            if (!result) {
+                auto reason = result.error().getIf<::rosa::remote::TransportError>();
+                return ::tl::make_unexpected(EntityFailure(reason ? *reason : ::rosa::remote::TransportError::kUnknown,
+                                                           result.error().code(), result.error().message()));
+            }
+            if (!*result) {
+                return ::tl::make_unexpected(
+                    EntityFailure(JointControlError::kJointNotFound, 0, "unknown joint: " + id));
+            }
+            return ::std::move(**result);
+        });
+    }
+
+    ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    enable() override {
         return group_.enable();
     }
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> disable() override {
+
+    ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    disable() override {
         return group_.disable();
     }
-    ::rosa::StateView<JointStatusGroup, ::rosa::Issue<::rosa::TransportError>> observeStatuses() override {
-        return group_.observeStatuses();
+
+    ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    stopControlled() override {
+        return group_.stopControlled();
     }
-    ::rosa::StateView<JointStateGroup, ::rosa::Issue<::rosa::TransportError>> observeStates() override {
-        return group_.observeStates();
-    }
-    ::async::task<::tl::expected<void, ::rosa::Failure<SetJointTargetError, ::rosa::TransportError>>> setTarget(
-        JointTarget target) override {
-        return group_.setTargets({::std::move(target)});
+
+    ::async::task<
+        ::tl::expected<void, ::rosa::ErrorInfo<::rosa::ErrorSet<JointControlError, ::rosa::remote::TransportError>>>>
+    setTarget(JointTarget target, ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout = ::tl::nullopt) override {
+        return group_.setTargets({::std::move(target)}, watchdogTimeout);
     }
 
    private:
+    ::std::shared_ptr<JointControlService> service_;
     ::std::string id_;
     JointGroupEntity group_;
 };

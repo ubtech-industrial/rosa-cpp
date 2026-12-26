@@ -8,7 +8,8 @@
 namespace rosa::context {
 namespace detail {
 class ServiceHostingManager;
-}
+class SessionPool;
+} // namespace detail
 } // namespace rosa::context
 
 namespace rosa::context::detail {
@@ -43,15 +44,17 @@ class ContextRuntime final {
 
     const ::std::shared_ptr<::rosa::context::ServiceGateway>& gateway() const noexcept;
     const ::std::shared_ptr<ServiceHostingManager>& hosting() const noexcept;
+    const ::std::shared_ptr<SessionPool>& sessions() const noexcept;
     const ::std::string& packageId() const noexcept;
 
    private:
-    // Declared first, so it is destroyed last: the gateway releases its
-    // outstanding transport work while the runtime the keep-alive points at
-    // still drives the queue.
+    // Declared first, so it is destroyed last: the gateway and pooled sessions
+    // release their outstanding transport work while the runtime the keep-alive
+    // points at still drives the queue.
     ::std::shared_ptr<void> keepAlive_;
     ::std::shared_ptr<::rosa::context::ServiceGateway> gateway_;
     ::std::shared_ptr<ServiceHostingManager> hosting_;
+    ::std::shared_ptr<SessionPool> sessions_;
     ::std::string packageId_;
 };
 

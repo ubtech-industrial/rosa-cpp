@@ -1,18 +1,23 @@
 #include "rosa/hardware/direct/detail/CameraServiceIceoryx2Host.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
-#include <iox2/iceoryx2.hpp>
+#include <condition_variable>
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include "rosa/direct/detail/HandleFactory.h"
-#include "rosa/direct/detail/Iceoryx2Reader.h"
-#include "rosa/direct/detail/Iceoryx2Writer.h"
+#include "rosa/direct/Domain.h"
+#include "rosa/direct/Payload.h"
+#include "rosa/direct/Topic.h"
 #include "rosa/hardware/detail/CameraServiceGatewayProxy.h"
+#include "rosa/hardware/direct/DirectChannel.h"
 #include "rosa/hardware/direct/detail/CameraWire.h"
+#include "rosa/hardware/direct/detail/DirectDirectory.h"
+#include "rosa/hardware/direct/detail/DirectRuntime.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Protocol.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Requests.h"
 #include "rosa/hardware/direct/detail/Iceoryx2Streams.h"
@@ -20,17 +25,17 @@
 
 namespace rosa::hardware::direct::detail {
 namespace {
-using ::rosa::direct::Loan;
-using ::rosa::direct::detail::HandleFactory;
-using ::rosa::direct::detail::Iceoryx2Node;
-using FrameWriter = ::rosa::direct::detail::Iceoryx2WriterCore<::iox2::bb::Slice<uint8_t>, FrameHeader, CameraFrame>;
-using InfoStream = StateStream<CameraDeviceInfoWire>;
+using ::rosa::hardware::direct::Loan;
+using FramePayload = ::rosa::direct::Framed<FrameHeader, uint8_t>;
+using InfoStream = StateStream<CameraDescriptorWire>;
 using StatusStream = StateStream<CameraStatusWire>;
-using SettingsStream = StateStream<StreamSettingsWire>;
 using CalibrationStream = StateStream<CameraCalibrationWire>;
 
-tl::unexpected<Failure<TransportError>> failure(TransportError error) {
-    return tl::make_unexpected(Failure<TransportError>(error));
+using TransportError = ::rosa::remote::TransportError;
+using TransportFailure = ::rosa::ErrorInfo<TransportError>;
+
+tl::unexpected<TransportFailure> failure(TransportError error) {
+    return tl::make_unexpected(TransportFailure(error));
 }
 
 template <class Value, class Wire>
@@ -40,182 +45,191 @@ bool fits(const Value& value) {
 }
 
 bool validStream(const CameraServant::Stream& stream) {
-    const auto& descriptor = stream.descriptor;
-    if (descriptor.streamId.empty() || descriptor.streamId.size() > kMaxStreamIdLength || stream.maxFrameBytes == 0 ||
-        !knownEnumerator(descriptor.type) || !knownEnumerator(descriptor.viewpoint))
+    const auto& sd = stream.descriptor;
+    if (sd.streamId.empty() || sd.streamId.size() > kMaxStreamIdLength || sd.opticalFrameId.size() > kMaxTextLength ||
+        stream.maxFrameBytes == 0 || !knownEnumerator(sd.modality) || !knownEnumerator(sd.viewpoint) ||
+        sd.supportedProfiles.empty() || sd.supportedProfiles.size() > kMaxStreamProfilesPerStream ||
+        sd.depthRanges.size() > kMaxDepthRangesPerStream)
         return false;
-    for (const auto& profile : stream.profiles)
-        if (profile.streamId != descriptor.streamId || profile.type != descriptor.type ||
-            profile.viewpoint != descriptor.viewpoint || !fits<StreamProfile, StreamProfileWire>(profile))
+    bool initialListed = false;
+    for (const auto& profile : sd.supportedProfiles) {
+        if (profile.widthPx == 0 || profile.heightPx == 0 || !std::isfinite(profile.frameRateHz) ||
+            profile.frameRateHz <= 0.0 || profile.encoding.empty() || !fits<StreamProfile, StreamProfileWire>(profile))
             return false;
-    if (stream.profile) {
-        bool listed = false;
-        for (const auto& profile : stream.profiles)
-            listed = listed || sameProfile(profile, *stream.profile);
-        if (!listed)
+        if (sameProfile(profile, stream.initialProfile))
+            initialListed = true;
+    }
+    if (!initialListed)
+        return false;
+    for (const auto& range : sd.depthRanges) {
+        if (range.mode && !knownEnumerator(*range.mode))
+            return false;
+        if (!std::isfinite(range.minDepthMeter) || !std::isfinite(range.maxDepthMeter) || range.minDepthMeter <= 0.0 ||
+            range.minDepthMeter > range.maxDepthMeter)
             return false;
     }
-    if (stream.settings.gain && !std::isfinite(*stream.settings.gain))
-        return false;
-    return !stream.calibration || validCalibrationData(*stream.calibration);
+    return true;
 }
 
-// The description fits the transport and is consistent.
 bool validDescription(const CameraServant::Description& description) {
     const auto& streams = description.streams;
-    if (description.cameraId.empty() || description.cameraId.size() > kMaxCameraIdLength || streams.empty() ||
-        streams.size() > kMaxStreams || !knownEnumerator(description.type))
+    if (description.cameraId.empty() || description.cameraId.size() > kMaxCameraIdLength ||
+        description.mountingFrameId.size() > kMaxTextLength || streams.empty() || streams.size() > kMaxStreams)
         return false;
-    size_t profiles = 0;
     for (size_t i = 0; i < streams.size(); ++i) {
         if (!validStream(streams[i]))
             return false;
-        profiles += streams[i].profiles.size();
         for (size_t j = 0; j < i; ++j)
             if (streams[i].descriptor.streamId == streams[j].descriptor.streamId)
                 return false;
     }
-    CameraDeviceInfo info;
-    info.cameraId = description.cameraId;
-    info.vendor = description.vendor;
-    info.model = description.model;
-    return profiles <= kMaxStreamProfiles && fits<CameraDeviceInfo, CameraDeviceInfoWire>(info);
+    if (description.initialCalibration && !validCalibrationData(*description.initialCalibration))
+        return false;
+    CameraDescriptor desc;
+    desc.cameraId = description.cameraId;
+    desc.mountingFrameId = description.mountingFrameId;
+    desc.vendor = description.vendor;
+    desc.model = description.model;
+    desc.supportsHardwareSync = description.supportsHardwareSync;
+    for (const auto& s : streams)
+        desc.supportedStreams.push_back(s.descriptor);
+    return fits<CameraDescriptor, CameraDescriptorWire>(desc);
 }
 
-CameraTimestamp wallClock() noexcept {
-    return std::chrono::time_point_cast<CameraTimestamp::duration>(std::chrono::system_clock::now());
-}
+class FrameWriter {
+   public:
+    static tl::expected<std::shared_ptr<FrameWriter>, TransportFailure> open(const std::string& cameraId,
+                                                                             const CameraServant::Stream& stream,
+                                                                             const CameraHostOptions& options) {
+        auto domain = sharedDirectDomain();
+        if (!domain)
+            return tl::make_unexpected(domain.error());
+        const std::string channelName = cameraFramesName(cameraId, stream.descriptor.streamId);
+        auto channel = parseDirectChannel(channelName);
+        if (!channel)
+            return tl::make_unexpected(channel.error());
+        ::rosa::direct::TopicOptions opts;
+        opts.queueDepth = options.queueDepth;
+        opts.historyDepth = 0;
+        opts.maxSubscribers = options.maxReaders;
+        opts.maxLeasesPerSubscriber = options.maxLeases;
+        opts.maxLoans = options.maxLoans;
+        opts.maxElements = stream.maxFrameBytes;
+        opts.overflowPolicy = ::rosa::direct::OverflowPolicy::kDropOldest;
+        auto pub = (*domain)->openPublisher<FramePayload>(*channel, opts);
+        if (!pub)
+            return tl::make_unexpected(mapDirectError(pub.error()));
+        auto reg = DirectDirectory::announce(**domain, channelName);
+        return std::shared_ptr<FrameWriter>(new FrameWriter(
+            std::move(*domain), std::move(*pub), std::move(reg), makeInlineString<kMaxCameraIdLength>(cameraId),
+            makeInlineString<kMaxStreamIdLength>(stream.descriptor.streamId)));
+    }
 
-tl::expected<std::shared_ptr<FrameWriter>, Failure<TransportError>> openFrames(
-    const std::shared_ptr<Iceoryx2Node>& node, const std::string& cameraId, const CameraServant::Stream& stream,
-    const CameraHostOptions& options) {
-    const auto name = cameraFramesName(cameraId, stream.descriptor.streamId);
-    auto dataName = ::iox2::ServiceName::create(name.c_str());
-    auto ready = ::iox2::ServiceName::create(readyName(name).c_str());
-    if (!dataName.has_value() || !ready.has_value())
-        return failure(TransportError::kInvalidArgument);
-    auto service = node->service_builder(dataName.value())
-                       .publish_subscribe<::iox2::bb::Slice<uint8_t>>()
-                       .user_header<FrameHeader>()
-                       .subscriber_max_buffer_size(options.queueDepth)
-                       .subscriber_max_borrowed_samples(options.maxLeases)
-                       .max_subscribers(options.maxReaders)
-                       .max_publishers(1)
-                       .open_or_create();
-    if (!service.has_value())
-        return failure(TransportError::kUnavailable);
-    auto publisher = service.value()
-                         .publisher_builder()
-                         .initial_max_slice_len(stream.maxFrameBytes)
-                         .max_loaned_samples(options.maxLoans)
-                         .create();
-    auto event = node->service_builder(ready.value())
-                     .event()
-                     .max_notifiers(1)
-                     .max_listeners(options.maxReaders)
-                     .open_or_create();
-    if (!publisher.has_value() || !event.has_value())
-        return failure(TransportError::kUnavailable);
-    auto notifier = event.value().notifier_builder().create();
-    if (!notifier.has_value())
-        return failure(TransportError::kUnavailable);
-    const StreamId streamId(stream.descriptor.streamId);
-    return FrameWriter::assemble(
-        node, std::move(publisher.value()), std::move(notifier.value()),
-        [streamId](FrameWriter::SampleUninit& sample, CameraFrame& frame) {
-            auto payload = sample.payload_mut();
-            CameraFrameBinder::bind(frame, gsl::span<uint8_t>(payload.data(), payload.number_of_elements()));
-            frame.streamId = streamId;
-        },
-        // data() is bound above and cannot be re-pointed, so only the metadata needs checking.
-        [streamId](FrameWriter::SampleUninit& sample, CameraFrame& frame) {
-            frame.streamId = streamId;
-            if (!frame.valid())
-                return false;
-            if (frame.timestamp == CameraTimestamp{})
-                frame.timestamp = wallClock();
-            auto& header = sample.user_header_mut();
-            header.streamId = frame.streamId;
-            header.frameId = frame.frameId;
-            header.timestamp = frame.timestamp;
-            header.height = frame.height;
-            header.width = frame.width;
-            header.encoding = frame.encoding;
-            header.isBigEndian = frame.isBigEndian ? 1 : 0;
-            header.step = frame.step;
-            return true;
-        },
-        options.maxLoans);
-}
+    tl::expected<Loan<CameraFrame>, TransportFailure> loan(uint64_t bytes) {
+        auto loaned = publisher_.loanForOverwrite(bytes);
+        if (!loaned)
+            return tl::make_unexpected(mapDirectError(loaned.error()));
+        CameraFrame view;
+        CameraFrameBinder::bind(view, loaned->elements());
+        view.cameraId = cameraId_;
+        view.streamId = streamId_;
+        const CameraId cameraId = cameraId_;
+        const StreamId streamId = streamId_;
+        return makeFramedLoan<FrameHeader, uint8_t, CameraFrame>(
+            std::move(*loaned), std::move(view), this, [cameraId, streamId](FrameHeader& header, CameraFrame& frame) {
+                frame.cameraId = cameraId;
+                frame.streamId = streamId;
+                if (!frame.valid())
+                    return false;
+                header.cameraId = frame.cameraId;
+                header.streamId = frame.streamId;
+                header.frameId = frame.frameId;
+                header.sequence = frame.sequence;
+                header.sampledAt = frame.sampledAt;
+                header.calibrationRevision = frame.calibrationRevision;
+                header.widthPx = frame.widthPx;
+                header.heightPx = frame.heightPx;
+                header.encoding = frame.encoding;
+                header.rowStrideBytes = frame.rowStrideBytes;
+                header.syncGroupId = CameraFrameBinder::syncGroupId(frame);
+                return true;
+            });
+    }
 
-// The writers of one camera, attached to the servant while the host runs.
+    const void* owner() const noexcept {
+        return this;
+    }
+
+    void close() noexcept {
+        directoryReg_.release();
+        publisher_.close();
+    }
+
+   private:
+    FrameWriter(std::shared_ptr<::rosa::direct::Domain> domain, ::rosa::direct::Publisher<FramePayload> publisher,
+                DirectDirectoryRegistration directoryReg, CameraId cameraId, StreamId streamId)
+        : domain_(std::move(domain)),
+          publisher_(std::move(publisher)),
+          directoryReg_(std::move(directoryReg)),
+          cameraId_(cameraId),
+          streamId_(streamId) {
+    }
+
+    std::shared_ptr<::rosa::direct::Domain> domain_;
+    ::rosa::direct::Publisher<FramePayload> publisher_;
+    DirectDirectoryRegistration directoryReg_;
+    const CameraId cameraId_;
+    const StreamId streamId_;
+};
+
 class CameraPort final : public CameraServantPort {
    public:
     CameraPort(std::string cameraId, std::vector<std::string> streamIds,
                std::vector<std::shared_ptr<FrameWriter>> frames, std::shared_ptr<InfoStream> info,
-               std::shared_ptr<StatusStream> status, std::vector<std::shared_ptr<SettingsStream>> settings,
-               std::vector<std::shared_ptr<CalibrationStream>> calibrations)
+               std::shared_ptr<StatusStream> status, std::shared_ptr<CalibrationStream> calibration)
         : cameraId_(std::move(cameraId)),
           streamIds_(std::move(streamIds)),
           frames_(std::move(frames)),
           info_(std::move(info)),
           status_(std::move(status)),
-          settings_(std::move(settings)),
-          calibrations_(std::move(calibrations)) {
+          calibration_(std::move(calibration)) {
     }
+
     tl::expected<Loan<CameraFrame>, FailureType> loanFrame(size_t stream, uint64_t bytes) override {
         return frames_.at(stream)->loan(bytes);
     }
     tl::optional<size_t> streamOf(const Loan<CameraFrame>& frame) const override {
         for (size_t stream = 0; stream < frames_.size(); ++stream)
-            if (HandleFactory::ownedBy(frame, frames_[stream]->owner()))
+            if (DirectChannelAccess::ownedBy(frame, frames_[stream]->owner()))
                 return stream;
         return tl::nullopt;
     }
     tl::expected<void, FailureType> writeFrame(Loan<CameraFrame>&& frame) override {
         if (!streamOf(frame))
-            return failure(TransportError::kInvalidArgument);
-        return HandleFactory::write(std::move(frame));
+            return failure(TransportError::kProtocol);
+        return DirectChannelAccess::writeLoan(std::move(frame));
     }
-    tl::expected<::rosa::direct::Reader<CameraFrame>, FailureType> openFrames(size_t stream) override {
+    tl::expected<::rosa::hardware::direct::Reader<CameraFrame>, FailureType> openFrames(size_t stream) override {
         return openIceoryx2CameraFrames(cameraId_, streamIds_.at(stream));
     }
     tl::expected<void, FailureType> writeStatus(const CameraStatus& status) override {
         CameraStatusWire wire;
         if (!toWire(status, wire))
-            return failure(TransportError::kInvalidArgument);
+            return failure(TransportError::kProtocol);
         return status_->write(wire);
     }
-    tl::expected<void, FailureType> writeStreamSettings(size_t stream, const StreamSettings& settings) override {
-        StreamSettingsWire wire;
-        if (!toWire(settings, wire))
-            return failure(TransportError::kInvalidArgument);
-        return settings_.at(stream)->write(wire);
-    }
-    tl::expected<void, FailureType> writeCalibration(size_t stream, const CameraCalibration& calibration) override {
+    tl::expected<void, FailureType> writeCalibration(const tl::optional<CameraCalibration>& calibration) override {
         CameraCalibrationWire wire;
         if (!toWire(calibration, wire))
-            return failure(TransportError::kInvalidArgument);
-        return calibrations_.at(stream)->write(wire);
-    }
-    // Readers that joined since the last call get each state's latest value.
-    void welcome() {
-        info_->welcome();
-        status_->welcome();
-        for (const auto& stream : settings_)
-            stream->welcome();
-        for (const auto& stream : calibrations_)
-            stream->welcome();
+            return failure(TransportError::kProtocol);
+        return calibration_->write(wire);
     }
     void close() noexcept {
         for (const auto& writer : frames_)
             writer->close();
         info_->close();
         status_->close();
-        for (const auto& stream : settings_)
-            stream->close();
-        for (const auto& stream : calibrations_)
-            stream->close();
+        calibration_->close();
     }
 
    private:
@@ -224,211 +238,40 @@ class CameraPort final : public CameraServantPort {
     const std::vector<std::shared_ptr<FrameWriter>> frames_;
     const std::shared_ptr<InfoStream> info_;
     const std::shared_ptr<StatusStream> status_;
-    const std::vector<std::shared_ptr<SettingsStream>> settings_;
-    const std::vector<std::shared_ptr<CalibrationStream>> calibrations_;
+    const std::shared_ptr<CalibrationStream> calibration_;
 };
 
-// Stream ids of a request as views into it; nullopt when malformed.
 tl::optional<std::vector<std::string_view>> viewsOf(const StreamIds& ids) {
-    if (!ids.valid())
+    if (!ids.isValid())
         return tl::nullopt;
     std::vector<std::string_view> views;
-    for (const auto& id : ids) {
-        if (!id.valid())
+    views.reserve(ids.size());
+    for (const auto& id : ids.view()) {
+        if (!id.isValid())
             return tl::nullopt;
         views.push_back(id.view());
     }
     return views;
 }
 
-void malformed(int32_t& transportError) {
-    transportError = static_cast<int32_t>(TransportError::kInvalidArgument);
+template <class ReplyWithDomain>
+void fillCameraFailure(ReplyWithDomain& reply, const CameraService::OpFailureType& error) {
+    reply.accepted = 0;
+    if (auto domain = error.getIf<CameraError>()) {
+        reply.hasDomainError = 1;
+        reply.domainError = static_cast<int32_t>(*domain);
+    } else if (auto transport = error.getIf<TransportError>()) {
+        reply.hasDomainError = 0;
+        reply.transportError = static_cast<int32_t>(*transport);
+    } else {
+        reply.hasDomainError = 0;
+        reply.transportError = static_cast<int32_t>(TransportError::kUnknown);
+    }
 }
 } // namespace
 
 struct CameraServiceIceoryx2Host::Impl {
     Impl(std::shared_ptr<CameraServant> hosted, CameraHostOptions opts) : servant(std::move(hosted)), options(opts) {
-    }
-
-    tl::expected<void, FailureType> open() {
-        auto created =
-            ::iox2::NodeBuilder().signal_handling_mode(::iox2::SignalHandlingMode::Disabled).create<kIceoryx2Ipc>();
-        if (!created.has_value())
-            return failure(TransportError::kUnavailable);
-        auto node = std::make_shared<Iceoryx2Node>(std::move(created.value()));
-        // A crashed predecessor's publishers would otherwise occupy the single slots.
-        ::rosa::direct::detail::cleanupDeadIceoryx2Nodes(*node);
-        const auto& id = servant->cameraId();
-        const StreamSizing sizing{options.maxReaders, options.queueDepth, options.maxLeases};
-        std::vector<std::string> streamIds;
-        std::vector<std::shared_ptr<FrameWriter>> frames;
-        std::vector<std::shared_ptr<SettingsStream>> settings;
-        std::vector<std::shared_ptr<CalibrationStream>> calibrations;
-        // The description is static: written once, before any reader can see the camera.
-        auto info = InfoStream::open(node, cameraInfoName(id), sizing);
-        if (!info)
-            return tl::make_unexpected(info.error());
-        CameraDeviceInfoWire infoWire;
-        auto described = servant->getDeviceInfo(id);
-        if (!described || !*described || !toWire(**described, infoWire))
-            return failure(TransportError::kInvalidArgument);
-        auto written = (*info)->write(infoWire);
-        if (!written)
-            return written;
-        auto status = StatusStream::open(node, cameraStatusName(id), sizing);
-        if (!status)
-            return tl::make_unexpected(status.error());
-        for (const auto& stream : servant->description().streams) {
-            const auto& streamId = stream.descriptor.streamId;
-            auto writer = openFrames(node, id, stream, options);
-            if (!writer)
-                return tl::make_unexpected(writer.error());
-            auto streamSettings = SettingsStream::open(node, cameraSettingsName(id, streamId), sizing);
-            if (!streamSettings)
-                return tl::make_unexpected(streamSettings.error());
-            auto calibration = CalibrationStream::open(node, cameraCalibrationName(id, streamId), sizing);
-            if (!calibration)
-                return tl::make_unexpected(calibration.error());
-            streamIds.push_back(streamId);
-            frames.push_back(std::move(*writer));
-            settings.push_back(std::move(*streamSettings));
-            calibrations.push_back(std::move(*calibration));
-        }
-        port = std::make_shared<CameraPort>(id, std::move(streamIds), std::move(frames), std::move(*info),
-                                            std::move(*status), std::move(settings), std::move(calibrations));
-
-        auto ready = responder.open(node, cameraRequestsReadyName(id), options.maxProxies,
-                                    ::rosa::hardware::kCameraServiceServiceName);
-        if (!ready)
-            return ready;
-        bool opened = open(openCamera, kCameraOpen) && open(closeCamera, kCameraClose) &&
-                      open(startStreams, kCameraStartStreams) && open(stopStreams, kCameraStopStreams) &&
-                      open(stopAllStreams, kCameraStopAllStreams) &&
-                      open(listProfiles, kCameraListSupportedStreamProfiles) &&
-                      open(getProfile, kCameraGetStreamProfile) && open(setProfile, kCameraSetStreamProfile) &&
-                      open(setSettings, kCameraSetStreamSettings) && open(listCalibrations, kCameraListCalibrations) &&
-                      open(setCalibration, kCameraSetCalibration);
-        if (!opened)
-            return failure(TransportError::kUnavailable);
-        if (!ServantAccess::attach(*servant, port))
-            return failure(TransportError::kFailedPrecondition);
-        return {};
-    }
-
-    template <class Payload, class Response>
-    bool open(std::unique_ptr<RequestServer<Payload, Response>>& server, RpcMethodDescriptor method) {
-        auto opened = responder.openServer<Payload, Response>(cameraName(servant->cameraId(), method), method.name);
-        if (!opened)
-            return false;
-        server = std::move(*opened);
-        return true;
-    }
-
-    // Detached first, so new servant calls fail with kUnavailable; one already
-    // holding the port fails on the closed writers.
-    void close() noexcept {
-        if (port) {
-            ServantAccess::detach(*servant, *port);
-            port->close();
-            port.reset();
-        }
-        nextReaderCheck = {};
-        openCamera.reset();
-        closeCamera.reset();
-        startStreams.reset();
-        stopStreams.reset();
-        stopAllStreams.reset();
-        listProfiles.reset();
-        getProfile.reset();
-        setProfile.reset();
-        setSettings.reset();
-        listCalibrations.reset();
-        setCalibration.reset();
-        responder.close();
-    }
-
-    // Each handler works on a private copy of the request payload.
-    void serve() {
-        CameraServant& camera = *servant;
-        const std::string& id = camera.cameraId();
-        while (running.load(std::memory_order_acquire)) {
-            bool handled = responder.drain(*openCamera, [&](auto&, Reply& reply) { answer(reply, camera.open(id)); });
-            handled |= responder.drain(*closeCamera, [&](auto&, Reply& reply) { answer(reply, camera.close(id)); });
-            handled |= responder.drain(*startStreams, [&](auto& request, Reply& reply) {
-                const StreamIds ids = request.payload();
-                if (auto views = viewsOf(ids))
-                    answer(reply, camera.startStreams(id, *views));
-                else
-                    malformed(reply.transportError);
-            });
-            handled |= responder.drain(*stopStreams, [&](auto& request, Reply& reply) {
-                const StreamIds ids = request.payload();
-                if (auto views = viewsOf(ids))
-                    answer(reply, camera.stopStreams(id, *views));
-                else
-                    malformed(reply.transportError);
-            });
-            handled |= responder.drain(*stopAllStreams,
-                                       [&](auto&, Reply& reply) { answer(reply, camera.stopAllStreams(id)); });
-            handled |= responder.drain(*listProfiles, [&](auto&, StreamProfilesReply& reply) {
-                auto profiles = camera.listSupportedStreamProfiles(id);
-                if (!profiles)
-                    return failTransport(reply.transportError, profiles.error());
-                for (const auto& profile : *profiles) {
-                    StreamProfileWire wire;
-                    if (!toWire(profile, wire) || !reply.profiles.push_back(wire))
-                        return malformed(reply.transportError);
-                }
-            });
-            handled |= responder.drain(*getProfile, [&](auto& request, StreamProfileReply& reply) {
-                const StreamId streamId = request.payload();
-                if (!streamId.valid())
-                    return malformed(reply.transportError);
-                auto profile = camera.getStreamProfile(id, streamId.view());
-                if (!profile)
-                    return failTransport(reply.transportError, profile.error());
-                if (!*profile)
-                    return;
-                StreamProfileWire wire;
-                if (!toWire(**profile, wire))
-                    return malformed(reply.transportError);
-                reply.profile = wire;
-            });
-            handled |= responder.drain(*setProfile, [&](auto& request, Reply& reply) {
-                const StreamProfileWire wire = request.payload();
-                if (auto profile = fromWire(wire))
-                    answer(reply, camera.setStreamProfile(id, *profile));
-                else
-                    malformed(reply.transportError);
-            });
-            handled |= responder.drain(*setSettings, [&](auto& request, Reply& reply) {
-                const StreamSettingsWire wire = request.payload();
-                if (auto settings = fromWire(wire))
-                    answer(reply, camera.setStreamSettings(id, *settings));
-                else
-                    malformed(reply.transportError);
-            });
-            handled |= responder.drain(*listCalibrations, [&](auto&, CameraCalibrationsReply& reply) {
-                auto calibrations = camera.listCalibrations(id);
-                if (!calibrations)
-                    return failTransport(reply.transportError, calibrations.error());
-                for (const auto& calibration : *calibrations) {
-                    CameraCalibrationWire wire;
-                    if (!toWire(calibration, wire) || !reply.calibrations.push_back(wire))
-                        return malformed(reply.transportError);
-                }
-            });
-            handled |= responder.drain(*setCalibration, [&](auto& request, Reply& reply) {
-                const CameraCalibrationWire wire = request.payload();
-                if (auto calibration = fromWire(wire))
-                    answer(reply, camera.setCalibration(id, *calibration));
-                else
-                    malformed(reply.transportError);
-            });
-            welcomeStateReaders();
-            if (!handled)
-                responder.wait();
-        }
     }
 
     template <class Result>
@@ -438,39 +281,154 @@ struct CameraServiceIceoryx2Host::Impl {
         else
             ::rosa::hardware::direct::detail::fail(reply, result.error());
     }
-    static void failTransport(int32_t& transportError, const Failure<TransportError>& reason) {
-        transportError = static_cast<int32_t>(transportReason(reason));
+
+    tl::expected<void, FailureType> open() {
+        const auto& id = servant->cameraId();
+        const StreamSizing sizing{options.maxReaders, 2, options.maxLeases};
+        std::vector<std::string> streamIds;
+        std::vector<std::shared_ptr<FrameWriter>> frames;
+
+        auto info = InfoStream::open(cameraInfoName(id), sizing);
+        if (!info)
+            return tl::make_unexpected(info.error());
+        CameraDescriptorWire infoWire;
+        auto described = servant->queryDescriptor(id);
+        if (!described || !*described || !toWire(**described, infoWire))
+            return failure(TransportError::kProtocol);
+        if (auto written = (*info)->write(infoWire); !written)
+            return written;
+
+        auto status = StatusStream::open(cameraStatusName(id), sizing);
+        if (!status)
+            return tl::make_unexpected(status.error());
+        auto calibration = CalibrationStream::open(cameraCalibrationName(id), sizing);
+        if (!calibration)
+            return tl::make_unexpected(calibration.error());
+
+        for (const auto& stream : servant->description().streams) {
+            const auto& streamId = stream.descriptor.streamId;
+            auto writer = FrameWriter::open(id, stream, options);
+            if (!writer)
+                return tl::make_unexpected(writer.error());
+            streamIds.push_back(streamId);
+            frames.push_back(std::move(*writer));
+        }
+
+        port = std::make_shared<CameraPort>(id, std::move(streamIds), std::move(frames), std::move(*info),
+                                            std::move(*status), std::move(*calibration));
+
+        if (auto ready = responder.open(options.maxProxies, ::rosa::hardware::kCameraServiceServiceName); !ready)
+            return ready;
+
+        CameraServant* camera = servant.get();
+        const std::string cameraId = id;
+        const bool attached =
+            static_cast<bool>(responder.attach<StreamId, StreamProfileReply>(
+                cameraName(id, kCameraQueryStreamProfile), kCameraQueryStreamProfile.name,
+                [camera, cameraId](const StreamId& request, StreamProfileReply& reply) {
+                    const StreamId streamId = request;
+                    if (!streamId.isValid()) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    auto profile = camera->queryStreamProfile(cameraId, streamId.view());
+                    if (!profile) {
+                        fillCameraFailure(reply, profile.error());
+                        return;
+                    }
+                    if (!toWire(*profile, reply.profile)) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    reply.accepted = 1;
+                })) &&
+            static_cast<bool>(responder.attach<SetStreamProfileRequest, Reply>(
+                cameraName(id, kCameraSetStreamProfile), kCameraSetStreamProfile.name,
+                [camera, cameraId](const SetStreamProfileRequest& request, Reply& reply) {
+                    const SetStreamProfileRequest local = request;
+                    if (!local.streamId.isValid()) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    auto profile = fromWire(local.profile);
+                    if (!profile) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    answer(reply, camera->setStreamProfile(cameraId, local.streamId.view(), *profile));
+                })) &&
+            static_cast<bool>(responder.attach<CameraLeaseRequest, CameraLeaseReply>(
+                cameraName(id, kCameraUpsertLease), kCameraUpsertLease.name,
+                [camera](const CameraLeaseRequest& request, CameraLeaseReply& reply) {
+                    const CameraLeaseRequest local = request;
+                    auto views = viewsOf(local.streamIds);
+                    if (!views || local.ttlNs <= 0) {
+                        reply.transportError = static_cast<int32_t>(TransportError::kProtocol);
+                        return;
+                    }
+                    auto gen = ServantAccess::upsertCameraLease(*camera, local.clientSessionId, local.requestId, *views,
+                                                                std::chrono::nanoseconds(local.ttlNs));
+                    if (!gen) {
+                        reply.accepted = 0;
+                        reply.hasDomainError = 1;
+                        reply.domainError = static_cast<int32_t>(gen.error());
+                        return;
+                    }
+                    reply.accepted = 1;
+                    reply.hostGeneration = *gen;
+                }));
+        if (!attached)
+            return failure(TransportError::kDisconnected);
+        if (!ServantAccess::attach(*servant, port))
+            return failure(TransportError::kProtocol);
+        if (auto started = responder.start(); !started)
+            return started;
+
+        {
+            std::lock_guard<std::mutex> lock(leaseMutex);
+            stoppingLeaseSweeper = false;
+        }
+        leaseThread = std::thread([this] { sweepLoop(); });
+        return {};
     }
 
-    // States are written rarely, so a reader that connected since the last
-    // write would wait for the next one; at most once per wait, hand readers
-    // that joined the latest values.
-    void welcomeStateReaders() {
-        const auto now = std::chrono::steady_clock::now();
-        if (now < nextReaderCheck)
-            return;
-        nextReaderCheck = now + Iceoryx2Responder::kWait;
-        port->welcome();
+    void sweepLoop() {
+        std::unique_lock<std::mutex> lock(leaseMutex);
+        while (!stoppingLeaseSweeper) {
+            leaseCv.wait_for(lock, std::chrono::milliseconds(500), [this] { return stoppingLeaseSweeper; });
+            if (stoppingLeaseSweeper)
+                break;
+            lock.unlock();
+            ServantAccess::expireCameraLeases(*servant);
+            lock.lock();
+        }
+    }
+
+    void close() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(leaseMutex);
+            stoppingLeaseSweeper = true;
+        }
+        leaseCv.notify_all();
+        if (leaseThread.joinable())
+            leaseThread.join();
+        responder.close();
+        if (port) {
+            ServantAccess::detach(*servant, *port);
+            port->close();
+            port.reset();
+        }
     }
 
     const std::shared_ptr<CameraServant> servant;
     const CameraHostOptions options;
     std::shared_ptr<CameraPort> port;
     Iceoryx2Responder responder;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> openCamera;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> closeCamera;
-    std::unique_ptr<RequestServer<StreamIds, Reply>> startStreams;
-    std::unique_ptr<RequestServer<StreamIds, Reply>> stopStreams;
-    std::unique_ptr<RequestServer<NoArguments, Reply>> stopAllStreams;
-    std::unique_ptr<RequestServer<NoArguments, StreamProfilesReply>> listProfiles;
-    std::unique_ptr<RequestServer<StreamId, StreamProfileReply>> getProfile;
-    std::unique_ptr<RequestServer<StreamProfileWire, Reply>> setProfile;
-    std::unique_ptr<RequestServer<StreamSettingsWire, Reply>> setSettings;
-    std::unique_ptr<RequestServer<NoArguments, CameraCalibrationsReply>> listCalibrations;
-    std::unique_ptr<RequestServer<CameraCalibrationWire, Reply>> setCalibration;
-    std::chrono::steady_clock::time_point nextReaderCheck{};
+    std::mutex leaseMutex;
+    std::condition_variable leaseCv;
+    bool stoppingLeaseSweeper{false};
+    std::thread leaseThread;
     std::atomic<bool> running{false};
-    std::thread thread;
 };
 
 CameraServiceIceoryx2Host::CameraServiceIceoryx2Host(std::shared_ptr<CameraServant> servant, CameraHostOptions options)
@@ -485,31 +443,22 @@ tl::expected<void, CameraServiceIceoryx2Host::FailureType> CameraServiceIceoryx2
     if (running())
         return {};
     if (!impl_->servant || ServantAccess::attached(*impl_->servant))
-        return failure(TransportError::kFailedPrecondition);
+        return failure(TransportError::kProtocol);
     const auto& options = impl_->options;
     if (!validDescription(impl_->servant->description()) || options.maxReaders == 0 || options.queueDepth == 0 ||
         options.maxLeases == 0 || options.maxLoans == 0 || options.maxProxies == 0)
-        return failure(TransportError::kInvalidArgument);
+        return failure(TransportError::kProtocol);
     auto opened = impl_->open();
     if (!opened) {
         impl_->close();
         return opened;
     }
     impl_->running.store(true, std::memory_order_release);
-    try {
-        impl_->thread = std::thread([impl = impl_.get()] { impl->serve(); });
-    } catch (...) {
-        impl_->running.store(false, std::memory_order_release);
-        impl_->close();
-        return failure(TransportError::kResourceExhausted);
-    }
     return {};
 }
 
 void CameraServiceIceoryx2Host::stop() noexcept {
     impl_->running.store(false, std::memory_order_release);
-    if (impl_->thread.joinable())
-        impl_->thread.join();
     impl_->close();
 }
 

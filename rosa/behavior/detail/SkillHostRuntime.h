@@ -1,12 +1,19 @@
 #pragma once
 
 #include <async++.h>
+#include <rosa/Subscription.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <tl/expected.hpp>
+#include <tl/optional.hpp>
+#include <unordered_map>
 #include <vector>
 
 #include "rosa/behavior/Skill.h"
@@ -23,7 +30,7 @@ enum class SkillHostRuntimeError {
     kStopping = 3,
 };
 
-/** Public local Host runtime.  It owns no global Scheduler or execution id. */
+/** Public local Host runtime backed by unidirectional SkillHostGateway. */
 class SkillHostRuntime final {
    public:
     using ContextDecorator =
@@ -33,7 +40,9 @@ class SkillHostRuntime final {
     SkillHostRuntime(std::string packageId, std::shared_ptr<detail::SkillRegistrationClient> registrationClient,
                      std::shared_ptr<detail::SkillExecutionReporter> reporter,
                      std::shared_ptr<detail::ChildSkillClient> childClient, ContextDecorator contextDecorator = {},
-                     TerminalReleaseCallback terminalReleaseCallback = {});
+                     TerminalReleaseCallback terminalReleaseCallback = {},
+                     tl::optional<detail::SkillHostId> hostId = tl::nullopt,
+                     tl::optional<std::chrono::nanoseconds> staleTimeout = tl::nullopt);
     ~SkillHostRuntime() noexcept;
 
     SkillHostRuntime(const SkillHostRuntime&) = delete;
@@ -50,14 +59,14 @@ class SkillHostRuntime final {
 
     async::task<tl::expected<void, SkillHostRuntimeError>> start();
     async::task<tl::expected<void, SkillHostRuntimeError>> stop();
-    // Dispatch a physical/system emergency-stop event to every active Skill.
-    // false means the Skill should enter its stopped-safe path; true preserves
-    // a paused-safe path for callers that explicitly need it.
-    void eStop(bool pausedOrStopped = false) noexcept;
-    bool eStopExecution(const std::string& executionId, bool pausedOrStopped) noexcept;
-    bool setEStopState(const std::string& executionId, SkillState state) noexcept;
+
+    void eStop(SkillEStopOutcome outcome = SkillEStopOutcome::kStopped) noexcept;
+    tl::expected<tl::optional<SkillResumeReadiness>, detail::LocalSkillHostFailure> eStopExecution(
+        const std::string& executionId, SkillEStopOutcome outcome) noexcept;
+    bool setEStopState(const std::string& executionId, SkillExecutionState state) noexcept;
     bool running() const;
-    detail::SkillHost* host() const;
+    detail::SkillHostImpl* host() const;
+    std::string sessionId() const;
 
    private:
     enum class State {
@@ -67,7 +76,21 @@ class SkillHostRuntime final {
         kStopping
     };
 
+    struct ExecutionMailbox {
+        std::deque<detail::SkillHostCommand> highPriority;
+        std::deque<detail::SkillHostCommand> normal;
+        bool active{false};
+    };
+
+    void startBackgroundLoops(const detail::SkillHostSessionLease& lease);
+    void stopBackgroundLoops() noexcept;
+    void enqueueCommand(detail::SkillHostCommand command);
+    void runCommandWorker();
+    void handleSessionLost(const std::string& observedSessionId) noexcept;
+
     std::string packageId_;
+    detail::SkillHostId hostId_;
+    tl::optional<std::chrono::nanoseconds> staleTimeout_;
     std::shared_ptr<detail::SkillRegistrationClient> registrationClient_;
     std::shared_ptr<detail::SkillExecutionReporter> reporter_;
     std::shared_ptr<detail::ChildSkillClient> childClient_;
@@ -78,6 +101,24 @@ class SkillHostRuntime final {
     std::vector<SkillMetadata> metadata_;
     mutable std::mutex mutex_;
     State state_{State::kStopped};
+    std::string activeSessionId_;
+    bool streamFailed_{false};
+
+    // Background command dispatch & heartbeat state
+    std::mutex loopsMutex_;
+    ::rosa::Subscription commandSubscription_;
+    std::mutex commandMutex_;
+    std::condition_variable commandCv_;
+    std::unordered_map<std::string, ExecutionMailbox> mailboxes_;
+    std::deque<std::string> readyExecutions_;
+    std::size_t idleWorkers_{0};
+    bool commandStop_{false};
+    std::vector<std::thread> commandWorkers_;
+
+    std::mutex heartbeatMutex_;
+    std::condition_variable heartbeatCv_;
+    bool heartbeatStop_{false};
+    std::thread heartbeatThread_;
 };
 
 } // namespace rosa::behavior

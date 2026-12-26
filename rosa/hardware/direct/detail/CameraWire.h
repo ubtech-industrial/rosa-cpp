@@ -7,146 +7,159 @@
 #include <tl/optional.hpp>
 #include <type_traits>
 
-#include "rosa/direct/Values.h"
+#include "rosa/direct/Layout.h"
+#include "rosa/direct/Payload.h"
 #include "rosa/hardware/direct/Camera.h"
 #include "rosa/hardware/direct/detail/WireValues.h"
 
-// Wire schema of the iceoryx2 direct camera binding: fixed-size, pointer-free
-// mirrors of the public camera values. Both ends must be built from the same
-// revision; layouts change together with the v1 prefix. Received bytes are
-// untrusted: read them once into private memory, then convert with fromWire,
-// which checks every length, enumerator, flag byte and number.
 namespace rosa::hardware::direct::detail {
 
-using CameraId = ::rosa::direct::InplaceString<kMaxCameraIdLength>;
-using CameraText = ::rosa::direct::InplaceString<kMaxTextLength>;
-using StreamIds = ::rosa::direct::InplaceVector<StreamId, kMaxStreams>;
+using CameraText = ::rosa::direct::InlineString<kMaxTextLength>;
+using StreamIds = ::rosa::direct::InlineVector<StreamId, kMaxStreams>;
+
+struct DepthRangeWire {
+    ::rosa::direct::InlineOptional<DepthRangeMode> mode{};
+    double minDepthMeter{};
+    double maxDepthMeter{};
+};
+
+struct StreamProfileWire {
+    uint32_t widthPx{};
+    uint32_t heightPx{};
+    double frameRateHz{};
+    FrameEncoding encoding{};
+    ::rosa::direct::InlineOptional<DepthRangeMode> depthRangeMode{};
+};
 
 struct StreamDescriptorWire {
     StreamId streamId{};
-    StreamType type{};
+    StreamModality modality{};
     Viewpoint viewpoint{};
+    FrameId opticalFrameId{};
+    ::rosa::direct::InlineVector<StreamProfileWire, kMaxStreamProfilesPerStream> supportedProfiles{};
+    ::rosa::direct::InlineVector<DepthRangeWire, kMaxDepthRangesPerStream> depthRanges{};
 };
-struct CameraDeviceInfoWire {
+
+struct CameraDescriptorWire {
+    CameraDescriptorWire() noexcept {
+    }
     CameraId cameraId{};
-    CameraType type{};
-    ::rosa::direct::InplaceOptional<CameraText> vendor{};
-    ::rosa::direct::InplaceOptional<CameraText> model{};
-    ::rosa::direct::InplaceVector<StreamDescriptorWire, kMaxStreams> supportedStreams{};
+    FrameId mountingFrameId{};
+    ::rosa::direct::InlineOptional<CameraText> vendor{};
+    ::rosa::direct::InlineOptional<CameraText> model{};
+    uint8_t supportsHardwareSync{};
+    ::rosa::direct::InlineVector<StreamDescriptorWire, kMaxStreams> supportedStreams{};
 };
+
 struct CameraStatusWire {
+    CameraStatusWire() noexcept {
+    }
     CameraId cameraId{};
-    CameraTimestamp timestamp{};
+    Uptime sampledAt{};
     CameraState state{};
     StreamIds activeStreams{};
 };
-struct StreamProfileWire {
-    StreamId streamId{};
-    StreamType type{};
-    Viewpoint viewpoint{};
-    uint32_t width{};
-    uint32_t height{};
-    uint32_t frameRate{};
-    FrameEncoding encoding{};
-};
-// Flags travel as bytes, so a peer's 2 is rejected instead of being undefined.
-struct StreamSettingsWire {
-    StreamId streamId{};
-    ::rosa::direct::InplaceOptional<uint8_t> autoExposure{};
-    ::rosa::direct::InplaceOptional<uint32_t> exposureTimeUs{};
-    ::rosa::direct::InplaceOptional<double> gain{};
-    ::rosa::direct::InplaceOptional<uint8_t> autoWhiteBalance{};
-    ::rosa::direct::InplaceOptional<uint32_t> whiteBalanceTemperature{};
-};
-struct RegionOfInterestWire {
-    uint32_t xOffset{};
-    uint32_t yOffset{};
-    uint32_t height{};
-    uint32_t width{};
-    uint8_t doRectify{};
-};
-struct CameraCalibrationWire {
-    StreamId streamId{};
-    CameraText frameId{};
-    CameraTimestamp timestamp{};
-    uint32_t height{};
-    uint32_t width{};
+
+struct OpticalIntrinsicsWire {
+    uint32_t widthPx{};
+    uint32_t heightPx{};
     CameraText distortionModel{};
-    ::rosa::direct::InplaceVector<double, kMaxDistortionCoefficients> d{};
-    ::rosa::direct::InplaceVector<double, 9> k{};
-    ::rosa::direct::InplaceVector<double, 9> r{};
-    ::rosa::direct::InplaceVector<double, 12> p{};
-    uint32_t binningX{};
-    uint32_t binningY{};
-    RegionOfInterestWire roi{};
+    ::rosa::direct::InlineVector<double, kMaxDistortionCoefficients> distortionCoeffs{};
+    ::rosa::direct::InlineVector<double, 9> intrinsicMatrixK{};
 };
-// The user header of every frame sample; the payload is the pixels.
+
+struct StreamIntrinsicsWire {
+    StreamId streamId{};
+    FrameId opticalFrameId{};
+    OpticalIntrinsicsWire intrinsics{};
+};
+
+struct FramedTransform3Wire {
+    FrameId parentFrameId{};
+    FrameId childFrameId{};
+    ::rosa::spatial::direct::Transform3 transform{};
+};
+
+struct CameraCalibrationWire {
+    CameraCalibrationWire() noexcept {
+    }
+    uint8_t hasValue{};
+    uint64_t revision{};
+    WallTimestamp calibratedAt{};
+    ::rosa::direct::InlineVector<StreamIntrinsicsWire, kMaxStreams> streamIntrinsics{};
+    ::rosa::direct::InlineVector<FramedTransform3Wire, kMaxInterStreamExtrinsics> interStreamExtrinsics{};
+};
+
+// User header of every frame sample; payload is the raw pixels.
 struct FrameHeader {
+    FrameHeader() noexcept {
+    }
+    CameraId cameraId{};
     StreamId streamId{};
     FrameId frameId{};
-    CameraTimestamp timestamp{};
-    uint32_t height{};
-    uint32_t width{};
+    uint64_t sequence{};
+    Uptime sampledAt{};
+    ::rosa::direct::InlineOptional<uint64_t> calibrationRevision{};
+    uint32_t widthPx{};
+    uint32_t heightPx{};
     FrameEncoding encoding{};
-    uint8_t isBigEndian{};
-    uint32_t step{};
+    uint32_t rowStrideBytes{};
+    uint64_t syncGroupId{};
 };
 
-// Replies that carry values; the others answer with the shared Reply.
-struct StreamProfilesReply {
-    int32_t transportError{};
-    ::rosa::direct::InplaceVector<StreamProfileWire, kMaxStreamProfiles> profiles{};
+struct SetStreamProfileRequest {
+    StreamId streamId{};
+    StreamProfileWire profile{};
 };
+
 struct StreamProfileReply {
+    uint8_t accepted{};
+    uint8_t hasDomainError{};
+    int32_t domainError{};
     int32_t transportError{};
-    ::rosa::direct::InplaceOptional<StreamProfileWire> profile{};
-};
-struct CameraCalibrationsReply {
-    int32_t transportError{};
-    ::rosa::direct::InplaceVector<CameraCalibrationWire, kMaxStreams> calibrations{};
+    StreamProfileWire profile{};
 };
 
-static_assert(std::is_trivially_copyable<CameraDeviceInfoWire>::value, "wire type");
-static_assert(std::is_trivially_copyable<CameraStatusWire>::value, "wire type");
+struct CameraLeaseRequest {
+    uint64_t clientSessionId{};
+    uint64_t requestId{};
+    int64_t ttlNs{};
+    StreamIds streamIds{};
+};
+
+struct CameraLeaseReply {
+    uint8_t accepted{};
+    uint8_t hasDomainError{};
+    int32_t domainError{};
+    int32_t transportError{};
+    uint64_t hostGeneration{};
+};
+
+static_assert(std::is_trivially_copyable<DepthRangeWire>::value, "wire type");
 static_assert(std::is_trivially_copyable<StreamProfileWire>::value, "wire type");
-static_assert(std::is_trivially_copyable<StreamSettingsWire>::value, "wire type");
+static_assert(std::is_trivially_copyable<StreamDescriptorWire>::value, "wire type");
+static_assert(std::is_trivially_copyable<CameraDescriptorWire>::value, "wire type");
+static_assert(std::is_trivially_copyable<CameraStatusWire>::value, "wire type");
 static_assert(std::is_trivially_copyable<CameraCalibrationWire>::value, "wire type");
 static_assert(std::is_trivially_copyable<FrameHeader>::value, "wire type");
-static_assert(std::is_trivially_copyable<StreamIds>::value, "wire type");
-static_assert(std::is_trivially_copyable<StreamProfilesReply>::value, "wire type");
+static_assert(std::is_trivially_copyable<SetStreamProfileRequest>::value, "wire type");
 static_assert(std::is_trivially_copyable<StreamProfileReply>::value, "wire type");
-static_assert(std::is_trivially_copyable<CameraCalibrationsReply>::value, "wire type");
+static_assert(std::is_trivially_copyable<CameraLeaseRequest>::value, "wire type");
+static_assert(std::is_trivially_copyable<CameraLeaseReply>::value, "wire type");
 
-// Public value to wire: false when a string or list exceeds the transport limits.
-bool toWire(const CameraDeviceInfo& value, CameraDeviceInfoWire& wire);
+bool toWire(const CameraDescriptor& value, CameraDescriptorWire& wire);
 bool toWire(const CameraStatus& value, CameraStatusWire& wire);
 bool toWire(const StreamProfile& value, StreamProfileWire& wire);
-bool toWire(const StreamSettings& value, StreamSettingsWire& wire);
-bool toWire(const CameraCalibration& value, CameraCalibrationWire& wire);
+bool toWire(const ::tl::optional<CameraCalibration>& value, CameraCalibrationWire& wire);
 
-// Wire to public value: nullopt unless every length, enumerator and flag
-// byte is well formed. Numbers and the stream id of a profile, settings or
-// calibration are passed as they are: whether they make sense is the
-// servant's to decide (an unknown stream, validCalibrationData, a finite gain),
-// and readers of states compare the stream id with the one they asked for.
-::tl::optional<CameraDeviceInfo> fromWire(const CameraDeviceInfoWire& wire);
+::tl::optional<CameraDescriptor> fromWire(const CameraDescriptorWire& wire);
 ::tl::optional<CameraStatus> fromWire(const CameraStatusWire& wire);
 ::tl::optional<StreamProfile> fromWire(const StreamProfileWire& wire);
-::tl::optional<StreamSettings> fromWire(const StreamSettingsWire& wire);
-::tl::optional<CameraCalibration> fromWire(const CameraCalibrationWire& wire);
+::tl::optional<::tl::optional<CameraCalibration>> fromWire(const CameraCalibrationWire& wire);
 
-// Calibration data a camera accepts: k and r hold 9 values, p 12, d at most
-// kMaxDistortionCoefficients, every value finite, height and width set, and
-// the texts within the transport limits.
 bool validCalibrationData(const CameraCalibration& calibration) noexcept;
-// Whether settings name any parameter to set.
-bool anyParameter(const StreamSettings& settings) noexcept;
-// Every field of the profile and of its stream id, encoding included.
 bool sameProfile(const StreamProfile& left, const StreamProfile& right) noexcept;
 
-// Gives adapters write access to CameraFrame's private payload binding. A
-// reader binds read-only memory; that is safe because readers only ever hand
-// out const CameraFrame, whose data() is read-only.
 class CameraFrameBinder {
    public:
     static void bind(CameraFrame& frame, gsl::span<uint8_t> data) noexcept {
@@ -155,6 +168,59 @@ class CameraFrameBinder {
     static void bind(CameraFrame& frame, gsl::span<const uint8_t> data) noexcept {
         frame.data_ = gsl::span<uint8_t>(const_cast<uint8_t*>(data.data()), data.size());
     }
+    static void setSyncGroupId(CameraFrame& frame, uint64_t groupId) noexcept {
+        frame.syncGroupId_ = groupId;
+    }
+    static uint64_t syncGroupId(const CameraFrame& frame) noexcept {
+        return frame.syncGroupId_;
+    }
 };
 
 } // namespace rosa::hardware::direct::detail
+
+namespace rosa::direct {
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::DepthRangeWire> {
+    static constexpr uint64_t id = 0x524f534100130001ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::StreamProfileWire> {
+    static constexpr uint64_t id = 0x524f534100130002ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::StreamDescriptorWire> {
+    static constexpr uint64_t id = 0x524f534100130003ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::CameraDescriptorWire> {
+    static constexpr uint64_t id = 0x524f534100130004ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::CameraStatusWire> {
+    static constexpr uint64_t id = 0x524f534100130005ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::CameraCalibrationWire> {
+    static constexpr uint64_t id = 0x524f534100130006ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::FrameHeader> {
+    static constexpr uint64_t id = 0x524f534100130007ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::SetStreamProfileRequest> {
+    static constexpr uint64_t id = 0x524f534100130008ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::StreamProfileReply> {
+    static constexpr uint64_t id = 0x524f534100130009ULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::CameraLeaseRequest> {
+    static constexpr uint64_t id = 0x524f53410013000aULL;
+};
+template <>
+struct LayoutTraits<::rosa::hardware::direct::detail::CameraLeaseReply> {
+    static constexpr uint64_t id = 0x524f53410013000bULL;
+};
+} // namespace rosa::direct

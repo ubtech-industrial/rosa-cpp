@@ -10,62 +10,92 @@ using wire::assign;
 using wire::flag;
 using wire::read;
 
-bool positive(const ::tl::optional<double>& value) noexcept {
-    return !value || (std::isfinite(*value) && *value > 0);
-}
-bool limit(double value) noexcept {
-    return std::isfinite(value) && value >= 0;
-}
+constexpr uint8_t kCapFreeDrive = 1u << 0;
+constexpr uint8_t kCapParkingBrake = 1u << 1;
+constexpr uint8_t kAllChassisCaps = kCapFreeDrive | kCapParkingBrake;
 } // namespace
 
-bool toWire(const ChassisDeviceInfo& value, ChassisDeviceInfoWire& wire) {
-    wire = ChassisDeviceInfoWire{};
-    wire.kinematicType = value.kinematicType;
-    wire.maxLinearSpeedX = value.maxLinearSpeedX;
-    wire.maxLinearSpeedY = value.maxLinearSpeedY;
-    wire.maxAngularSpeedZ = value.maxAngularSpeedZ;
-    wire.wheelBase = value.wheelBase;
-    wire.trackWidth = value.trackWidth;
-    return assign(wire.chassisId, value.chassisId);
+bool toWire(const ChassisDescriptor& value, ChassisDescriptorWire& wire) {
+    wire = ChassisDescriptorWire{};
+    wire.kinematics = value.kinematics;
+    wire.maxLinearXMeterPerSec = value.maxLinearXMeterPerSec;
+    wire.maxLinearYMeterPerSec = value.maxLinearYMeterPerSec;
+    wire.maxAngularZRadPerSec = value.maxAngularZRadPerSec;
+    wire.defaultWatchdogTimeoutNs = value.defaultWatchdogTimeout.count();
+    uint8_t mask = 0;
+    for (ChassisCapability cap : value.supportedCapabilities) {
+        switch (cap) {
+        case ChassisCapability::kFreeDrive:
+            mask |= kCapFreeDrive;
+            break;
+        case ChassisCapability::kParkingBrake:
+            mask |= kCapParkingBrake;
+            break;
+        default:
+            return false;
+        }
+    }
+    wire.capabilitiesMask = mask;
+    return assign(wire.baseFrameId, value.baseFrameId) && assign(wire.odometryFrameId, value.odometryFrameId);
 }
 
-void toWire(const ChassisStatus& value, bool odometryWritten, ChassisStatusWire& wire) {
+void toWire(const ChassisStatus& value, ChassisStatusWire& wire) {
     wire = ChassisStatusWire{};
-    wire.timestamp = value.timestamp;
-    wire.mode = value.mode;
+    wire.sampledAt = value.sampledAt;
+    wire.state = value.state;
+    wire.driveMode = value.driveMode;
     wire.moving = flag(value.moving);
-    wire.estop = flag(value.estop);
-    wire.fault = flag(value.fault);
-    wire.odometryWritten = flag(odometryWritten);
 }
 
-::tl::optional<ChassisDeviceInfo> fromWire(const ChassisDeviceInfoWire& wire) {
-    ChassisDeviceInfo value;
-    value.kinematicType = wire.kinematicType;
-    value.maxLinearSpeedX = wire.maxLinearSpeedX;
-    value.maxLinearSpeedY = wire.maxLinearSpeedY;
-    value.maxAngularSpeedZ = wire.maxAngularSpeedZ;
-    if (!knownEnumerator(wire.kinematicType) || !read(wire.chassisId, value.chassisId, true) ||
-        !read(wire.wheelBase, value.wheelBase) || !read(wire.trackWidth, value.trackWidth))
+::tl::optional<ChassisDescriptor> fromWire(const ChassisDescriptorWire& wire) {
+    if ((wire.capabilitiesMask & ~kAllChassisCaps) != 0)
+        return ::tl::nullopt;
+    ChassisDescriptor value;
+    value.kinematics = wire.kinematics;
+    value.maxLinearXMeterPerSec = wire.maxLinearXMeterPerSec;
+    value.maxLinearYMeterPerSec = wire.maxLinearYMeterPerSec;
+    value.maxAngularZRadPerSec = wire.maxAngularZRadPerSec;
+    value.defaultWatchdogTimeout = std::chrono::nanoseconds(wire.defaultWatchdogTimeoutNs);
+    if (!knownEnumerator(wire.kinematics) || !read(wire.baseFrameId, value.baseFrameId, false) ||
+        !read(wire.odometryFrameId, value.odometryFrameId, false))
+        return ::tl::nullopt;
+    if (wire.capabilitiesMask & kCapFreeDrive)
+        value.supportedCapabilities.insert(ChassisCapability::kFreeDrive);
+    if (wire.capabilitiesMask & kCapParkingBrake)
+        value.supportedCapabilities.insert(ChassisCapability::kParkingBrake);
+    if (!validDescriptor(value))
         return ::tl::nullopt;
     return value;
 }
 
 ::tl::optional<ChassisStatus> fromWire(const ChassisStatusWire& wire) {
     ChassisStatus value;
-    value.timestamp = wire.timestamp;
-    value.mode = wire.mode;
-    if (!knownEnumerator(wire.mode) || !read(wire.moving, value.moving) || !read(wire.estop, value.estop) ||
-        !read(wire.fault, value.fault) || wire.odometryWritten > 1)
+    value.sampledAt = wire.sampledAt;
+    value.state = wire.state;
+    value.driveMode = wire.driveMode;
+    if (!validUptime(wire.sampledAt) || !knownEnumerator(wire.state) || !knownEnumerator(wire.driveMode) ||
+        !read(wire.moving, value.moving))
         return ::tl::nullopt;
     return value;
 }
 
-bool validInfo(const ChassisDeviceInfo& info) noexcept {
-    return !info.chassisId.empty() && info.chassisId.size() <= kMaxChassisIdLength &&
-           knownEnumerator(info.kinematicType) && limit(info.maxLinearSpeedX) && limit(info.maxLinearSpeedY) &&
-           limit(info.maxAngularSpeedZ) && (holonomic(info.kinematicType) || info.maxLinearSpeedY == 0) &&
-           positive(info.wheelBase) && positive(info.trackWidth);
+bool validDescriptor(const ChassisDescriptor& descriptor) noexcept {
+    if (!knownEnumerator(descriptor.kinematics))
+        return false;
+    if (descriptor.baseFrameId.size() > kMaxTextLength || descriptor.odometryFrameId.size() > kMaxTextLength)
+        return false;
+    if (!std::isfinite(descriptor.maxLinearXMeterPerSec) || descriptor.maxLinearXMeterPerSec < 0.0 ||
+        !std::isfinite(descriptor.maxLinearYMeterPerSec) || descriptor.maxLinearYMeterPerSec < 0.0 ||
+        !std::isfinite(descriptor.maxAngularZRadPerSec) || descriptor.maxAngularZRadPerSec < 0.0)
+        return false;
+    if (descriptor.kinematics == DriveKinematics::kDifferential && descriptor.maxLinearYMeterPerSec != 0.0)
+        return false;
+    if (descriptor.defaultWatchdogTimeout <= std::chrono::nanoseconds::zero())
+        return false;
+    for (ChassisCapability cap : descriptor.supportedCapabilities)
+        if (!knownEnumerator(cap))
+            return false;
+    return true;
 }
 
 } // namespace rosa::hardware::direct::detail

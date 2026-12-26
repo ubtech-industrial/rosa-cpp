@@ -20,11 +20,15 @@ template <typename T>
 struct SkillFactory {
     static SkillRef key() {
         const auto value = metadata();
-        return {::rosa::packageId(), value.skillId, value.version};
+        return {value.skillRef.packageId.empty() ? ::rosa::packageId() : value.skillRef.packageId,
+                value.skillRef.skillId, value.skillRef.version};
     }
 
     static SkillMetadata metadata() {
-        return T::defaultMetadata();
+        auto value = T::defaultMetadata();
+        if (value.skillRef.packageId.empty())
+            value.skillRef.packageId = ::rosa::packageId();
+        return value;
     }
 
     template <typename... Args>

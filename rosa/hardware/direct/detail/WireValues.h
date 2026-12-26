@@ -7,7 +7,7 @@
 #include <tl/optional.hpp>
 #include <vector>
 
-#include "rosa/direct/Values.h"
+#include "rosa/direct/Layout.h"
 
 // Conversions between the public std values and the fixed-size wire values,
 // shared by the device wires. Writing returns false when a value exceeds its
@@ -15,66 +15,67 @@
 // not well formed.
 namespace rosa::hardware::direct::detail::wire {
 
-using ::rosa::direct::InplaceOptional;
-using ::rosa::direct::InplaceString;
-using ::rosa::direct::InplaceVector;
+using ::rosa::direct::InlineOptional;
+using ::rosa::direct::InlineString;
+using ::rosa::direct::InlineVector;
 
 template <size_t N>
-bool assign(InplaceString<N>& wire, const std::string& value) noexcept {
-    return wire.assign(value);
+bool assign(InlineString<N>& wire, const std::string& value) noexcept {
+    return wire.tryAssign(value);
 }
 template <size_t N>
-bool assign(InplaceOptional<InplaceString<N>>& wire, const ::tl::optional<std::string>& value) {
+bool assign(InlineOptional<InlineString<N>>& wire, const ::tl::optional<std::string>& value) {
     if (!value) {
         wire.reset();
         return true;
     }
-    InplaceString<N> text;
-    if (!text.assign(*value))
+    InlineString<N> text;
+    if (!text.tryAssign(*value))
         return false;
     wire = text;
     return true;
 }
 template <size_t N>
-bool assign(InplaceVector<double, N>& wire, const std::vector<double>& values) noexcept {
+bool assign(InlineVector<double, N>& wire, const std::vector<double>& values) noexcept {
     wire.clear();
     for (double value : values)
-        if (!wire.push_back(value))
+        if (!wire.tryPushBack(value))
             return false;
     return true;
 }
 inline uint8_t flag(bool value) noexcept {
     return value ? 1 : 0;
 }
-inline InplaceOptional<uint8_t> flag(const ::tl::optional<bool>& value) noexcept {
-    return value ? InplaceOptional<uint8_t>(flag(*value)) : InplaceOptional<uint8_t>{};
+inline InlineOptional<uint8_t> flag(const ::tl::optional<bool>& value) noexcept {
+    return value ? InlineOptional<uint8_t>(flag(*value)) : InlineOptional<uint8_t>{};
 }
 
 template <size_t N>
-bool read(const InplaceString<N>& wire, std::string& value, bool required) {
-    if (!wire.valid() || (required && wire.empty()))
+bool read(const InlineString<N>& wire, std::string& value, bool required) {
+    if (!wire.isValid() || (required && wire.empty()))
         return false;
     value.assign(wire.view());
     return true;
 }
 template <size_t N>
-bool read(const InplaceOptional<InplaceString<N>>& wire, ::tl::optional<std::string>& value) {
-    if (!wire.valid())
+bool read(const InlineOptional<InlineString<N>>& wire, ::tl::optional<std::string>& value) {
+    if (!wire.isValid())
         return false;
-    if (!wire) {
+    if (!wire.hasValue()) {
         value = ::tl::nullopt;
         return true;
     }
-    if (!wire->valid())
+    if (!wire.value().isValid())
         return false;
-    value = std::string(wire->view());
+    value = std::string(wire.value().view());
     return true;
 }
 template <size_t N>
-bool read(const InplaceVector<double, N>& wire, std::vector<double>& values) {
-    if (!wire.valid())
+bool read(const InlineVector<double, N>& wire, std::vector<double>& values) {
+    if (!wire.isValid())
         return false;
-    values.assign(wire.begin(), wire.end());
+    const auto span = wire.view();
+    values.assign(span.begin(), span.end());
     return true;
 }
 inline bool read(uint8_t wire, bool& value) noexcept {
@@ -83,15 +84,15 @@ inline bool read(uint8_t wire, bool& value) noexcept {
     value = wire == 1;
     return true;
 }
-inline bool read(const InplaceOptional<uint8_t>& wire, ::tl::optional<bool>& value) noexcept {
-    if (!wire.valid() || (wire && *wire > 1))
+inline bool read(const InlineOptional<uint8_t>& wire, ::tl::optional<bool>& value) noexcept {
+    if (!wire.isValid() || (wire.hasValue() && wire.value() > 1))
         return false;
-    value = wire ? ::tl::optional<bool>(*wire == 1) : ::tl::nullopt;
+    value = wire.hasValue() ? ::tl::optional<bool>(wire.value() == 1) : ::tl::nullopt;
     return true;
 }
 template <class T>
-bool read(const InplaceOptional<T>& wire, ::tl::optional<T>& value) {
-    if (!wire.valid())
+bool read(const InlineOptional<T>& wire, ::tl::optional<T>& value) {
+    if (!wire.isValid())
         return false;
     value = wire.toOptional();
     return true;

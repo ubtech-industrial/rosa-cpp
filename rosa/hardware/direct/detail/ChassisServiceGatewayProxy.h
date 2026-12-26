@@ -10,7 +10,6 @@
 
 namespace rosa::hardware::direct::detail {
 
-// One selected provider is retained for stateful operations and capabilities.
 class ChassisServiceGatewayProxy final : public Chassis {
    public:
     ChassisServiceGatewayProxy(::std::shared_ptr<::rosa::context::detail::ContextRuntime> runtime,
@@ -18,48 +17,36 @@ class ChassisServiceGatewayProxy final : public Chassis {
         : runtime_(::std::move(runtime)), key_(::std::move(key)), selector_(::std::move(selector)) {
     }
 
-    ::tl::expected<ChassisDeviceInfo, FailureType> getDeviceInfo() override {
-        return invoke<::tl::expected<ChassisDeviceInfo, FailureType>>(
-            [](auto& service) { return service.getDeviceInfo(); });
+    ::tl::expected<ChassisDescriptor, FailureType> queryDescriptor() const override {
+        return invoke<::tl::expected<ChassisDescriptor, FailureType>>(
+            [](const auto& service) { return service.queryDescriptor(); });
     }
-    DriveResult drive(const ChassisVelocity& velocity, ::tl::optional<::std::chrono::nanoseconds> timeout) override {
-        return invoke<DriveResult>([&](auto& service) { return service.drive(velocity, timeout); });
+    ChassisResult drive(const ::rosa::spatial::direct::Twist2& velocity,
+                        ::tl::optional<::std::chrono::nanoseconds> timeout) override {
+        return invoke<ChassisResult>([&](auto& service) { return service.drive(velocity, timeout); });
     }
-    ::tl::expected<void, FailureType> stop() override {
-        return invoke<::tl::expected<void, FailureType>>([](auto& service) { return service.stop(); });
+    ChassisResult stopControlled() override {
+        return invoke<ChassisResult>([](auto& service) { return service.stopControlled(); });
     }
-    FreeDriveResult enterFreeDrive() override {
-        return invoke<FreeDriveResult>([](auto& service) { return service.enterFreeDrive(); });
+    ChassisResult setDriveMode(ChassisDriveMode mode) override {
+        return invoke<ChassisResult>([&](auto& service) { return service.setDriveMode(mode); });
     }
-    ParkResult park() override {
-        return invoke<ParkResult>([](auto& service) { return service.park(); });
+    ChassisResult resetOdometry(const ::tl::optional<::rosa::spatial::direct::Pose2>& pose) override {
+        return invoke<ChassisResult>([&](auto& service) { return service.resetOdometry(pose); });
     }
-    ::tl::expected<void, FailureType> estop() override {
-        return invoke<::tl::expected<void, FailureType>>([](auto& service) { return service.estop(); });
-    }
-    ResetEstopResult resetEstop() override {
-        return invoke<ResetEstopResult>([](auto& service) { return service.resetEstop(); });
-    }
-    ResetOdometryResult resetOdometry(const ::tl::optional<::rosa::geometry::direct::Pose>& pose) override {
-        return invoke<ResetOdometryResult>([&](auto& service) { return service.resetOdometry(pose); });
-    }
-    ::tl::expected<ChassisStatusView, FailureType> observeStatus() override {
+    ::tl::expected<ChassisStatusView, FailureType> observeStatus() const override {
         return invoke<::tl::expected<ChassisStatusView, FailureType>>(
-            [](auto& service) { return service.observeStatus(); });
+            [](const auto& service) { return service.observeStatus(); });
     }
-    ::tl::expected<::rosa::direct::Reader<Odometry>, FailureType> observeOdometry() override {
-        return invoke<::tl::expected<::rosa::direct::Reader<Odometry>, FailureType>>(
-            [](auto& service) { return service.observeOdometry(); });
-    }
-    ::tl::expected<::rosa::direct::Lease<Odometry>, FailureType> getLatestOdometry() override {
-        return invoke<::tl::expected<::rosa::direct::Lease<Odometry>, FailureType>>(
-            [](auto& service) { return service.getLatestOdometry(); });
+    ::tl::expected<::rosa::hardware::direct::Reader<Odometry>, FailureType> observeOdometry() const override {
+        return invoke<::tl::expected<::rosa::hardware::direct::Reader<Odometry>, FailureType>>(
+            [](const auto& service) { return service.observeOdometry(); });
     }
 
    private:
-    ::tl::expected<::std::shared_ptr<Chassis>, ::rosa::context::ServiceGatewayFailure> target();
+    ::tl::expected<::std::shared_ptr<Chassis>, ::rosa::context::ServiceGatewayFailure> target() const;
     template <typename Result, typename Fn>
-    Result invoke(Fn&& fn) {
+    Result invoke(Fn&& fn) const {
         auto service = target();
         if (!service)
             return ::tl::make_unexpected(
@@ -69,7 +56,8 @@ class ChassisServiceGatewayProxy final : public Chassis {
     ::std::shared_ptr<::rosa::context::detail::ContextRuntime> runtime_;
     ::rosa::service::ServiceKey key_;
     ::rosa::context::ServiceSelector selector_;
-    ::std::mutex mutex_;
-    ::std::shared_ptr<Chassis> target_;
+    mutable ::std::mutex mutex_;
+    mutable ::std::shared_ptr<Chassis> target_;
 };
+
 } // namespace rosa::hardware::direct::detail

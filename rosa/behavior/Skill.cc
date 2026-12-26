@@ -1,5 +1,6 @@
 #include "rosa/behavior/Skill.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace rosa::behavior {
@@ -13,14 +14,15 @@ void Skill::hostStart(SkillContext& context, ::tl::optional<JsonDocument> instru
     onStart(context, ::std::move(instruction));
 }
 
-void Skill::hostRestore(SkillContext& context, ::tl::optional<JsonDocument> instruction, JsonDocument checkpoint) {
+SkillResumeReadiness Skill::hostRestore(SkillContext& context, ::tl::optional<JsonDocument> instruction,
+                                        JsonDocument checkpoint) {
     bindContext(context);
-    onRestore(context, ::std::move(instruction), ::std::move(checkpoint));
+    return onRestore(context, ::std::move(instruction), ::std::move(checkpoint));
 }
 
-SkillDuration Skill::hostPause(SkillContext& context) {
+void Skill::hostPause(SkillContext& context, SkillPauseBoundary boundary) {
     bindContext(context);
-    return onPause(context);
+    onPause(context, boundary);
 }
 
 void Skill::hostResume(SkillContext& context) {
@@ -28,14 +30,26 @@ void Skill::hostResume(SkillContext& context) {
     onResume(context);
 }
 
-SkillDuration Skill::hostStop(SkillContext& context) {
-    bindContext(context);
-    return onStop(context);
+void Skill::onPause(SkillContext&, SkillPauseBoundary) {
+    throw ::std::logic_error("Skill does not implement pause");
 }
 
-void Skill::hostEStop(SkillContext& context, bool pausedOrStopped) {
+void Skill::onStop(SkillContext&, SkillStopMode) {
+    throw ::std::logic_error("Skill does not implement stop");
+}
+
+::tl::optional<SkillResumeReadiness> Skill::onEStop(SkillContext&, SkillEStopOutcome) {
+    return ::tl::nullopt;
+}
+
+void Skill::hostStop(SkillContext& context, SkillStopMode mode) {
     bindContext(context);
-    onEStop(context, pausedOrStopped);
+    onStop(context, mode);
+}
+
+::tl::optional<SkillResumeReadiness> Skill::hostEStop(SkillContext& context, SkillEStopOutcome outcome) {
+    bindContext(context);
+    return onEStop(context, outcome);
 }
 
 SkillContext& Skill::hostExecutionContext() const {

@@ -22,7 +22,7 @@ inline constexpr ::std::string_view toString(InitError value) noexcept {
     return {};
 }
 
-using InitFailure = ::rosa::Failure<InitError>;
+using InitFailure = ::rosa::ErrorInfo<InitError>;
 
 // Initialization options. The package ID is the provider's stable runtime
 // identity: it is written as the Registry instance and must be unique within

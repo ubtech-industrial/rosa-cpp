@@ -1,16 +1,15 @@
-// Hand-maintained gRPC transport ownership until ts2x matches.
+// Context binding powered by rosa::remote (ServiceBinding + Server + SessionPool + RegistryTargetResolver).
 #pragma once
 
 #include <rosa/context/Context.h>
-#include <rosa/context/detail/GrpcServiceHost.h>
+#include <rosa/context/detail/RemoteGateway.h>
+#include <rosa/context/detail/RemoteServiceHost.h>
 #include <rosa/context/detail/ServiceHosting.h>
+#include <rosa/hardware/CameraServiceBinding.h>
 #include <rosa/hardware/detail/CameraEntity.h>
 #include <rosa/hardware/detail/CameraServiceGatewayProxy.h>
-#include <rosa/hardware/detail/CameraServiceGrpcServantInvoker.h>
-#include <rosa/hardware/detail/HardwareRemoteRuntime.h>
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -19,16 +18,15 @@ namespace rosa::detail {
 template <>
 struct ServiceHostFactory<::rosa::hardware::CameraService> {
     using Service = ::rosa::hardware::CameraService;
-    using Invoker = ::rosa::hardware::detail::CameraServiceGrpcServantInvoker;
 
     static ::rosa::service::ServiceKey defaultServiceKey() {
         return ::rosa::hardware::cameraServiceServiceKey();
     }
 
     static ::std::unique_ptr<HostedService> create(::std::shared_ptr<Service> implementation) {
-        return ::std::make_unique<GrpcServiceHost<Service, Invoker, ::rosa::hardware::detail::RemoteRuntime>>(
-            ::std::move(implementation), "rosa.hardware.grpc.CameraService",
-            ::rosa::service::EndpointScope::kBaseSubnet);
+        return ::std::make_unique<RemoteServiceHost<Service>>(
+            ::std::move(implementation), ::rosa::service::EndpointScope::kBaseSubnet,
+            ::std::string(::rosa::hardware::kCameraServiceGrpcServiceFqn));
     }
 };
 
@@ -53,7 +51,6 @@ namespace rosa::context::detail {
 template <>
 struct GatewayProxyFactory<::rosa::hardware::CameraService> {
     using Service = ::rosa::hardware::CameraService;
-    using Proxy = ::rosa::hardware::detail::CameraServiceGatewayProxy;
 
     static ::rosa::service::ServiceKey defaultServiceKey() {
         return ::rosa::hardware::cameraServiceServiceKey();
@@ -64,7 +61,7 @@ struct GatewayProxyFactory<::rosa::hardware::CameraService> {
         selector =
             selector.withBinding(::std::string(ServiceTraits<Service>::kContractVersion),
                                  ServiceTraits<Service>::kChannel, ::std::string(ServiceTraits<Service>::kProtocolFqn));
-        return ::std::make_shared<Proxy>(runtime, ::std::move(key), ::std::move(selector));
+        return makeRemoteGatewayClient<Service>(runtime, ::std::move(key), ::std::move(selector));
     }
 };
 

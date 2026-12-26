@@ -7,20 +7,21 @@
 namespace behavior {
 namespace {
 
-bool isTerminal(rosa::behavior::SkillState state) {
-    return state == rosa::behavior::SkillState::kSucceeded || state == rosa::behavior::SkillState::kFailed ||
-           state == rosa::behavior::SkillState::kStopped;
+bool isTerminal(rosa::behavior::SkillExecutionState state) {
+    return state == rosa::behavior::SkillExecutionState::kSucceeded ||
+           state == rosa::behavior::SkillExecutionState::kFailed ||
+           state == rosa::behavior::SkillExecutionState::kStopped;
 }
 
-tl::optional<ChildExecutionSnapshot> fromStatus(const rosa::behavior::SkillStatus& status) {
+tl::optional<ChildExecutionSnapshot> fromStatus(const rosa::behavior::SkillExecutionStatus& status) {
     ChildExecutionSnapshot snapshot;
     snapshot.state = status.state;
     if (status.progress)
         snapshot.progress = status.progress;
     if (status.successResult) {
         snapshot.terminalResult = status.successResult;
-    } else if (status.failure && status.failure->skillFailure) {
-        snapshot.terminalResult = status.failure->skillFailure;
+    } else if (status.failure && status.failure->skillDetail) {
+        snapshot.terminalResult = status.failure->skillDetail;
     }
     return snapshot;
 }
@@ -66,7 +67,7 @@ std::shared_ptr<ChildExecutionTracker::Observation> ChildExecutionTracker::obser
     auto observation = std::make_shared<Observation>();
     observation->view = context->observeChildStatus(executionId);
     const auto weak = std::weak_ptr<Observation>(observation);
-    observation->subscription = observation->view.observe(
+    observation->subscription = observation->view.subscribe(
         [weak](const auto& snapshot) {
             if (auto state = weak.lock()) {
                 {
@@ -87,7 +88,7 @@ std::shared_ptr<ChildExecutionTracker::Observation> ChildExecutionTracker::obser
         });
     {
         std::lock_guard<std::mutex> lock(observation->mutex);
-        // A closed StateView keeps its snapshot but observe() only completes.
+        // A closed StateView keeps its snapshot but subscribe() only completes.
         // Preserve that terminal value without overwriting a newer callback.
         if (!observation->current) {
             const auto initial = observation->view.snapshot();
@@ -143,7 +144,7 @@ void ChildExecutionTracker::cancel() {
             observation->closed = true;
         }
         observation->changed.notify_all();
-        observation->subscription.cancel();
+        observation->subscription.unsubscribe();
     }
 }
 

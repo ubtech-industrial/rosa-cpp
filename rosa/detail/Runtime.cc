@@ -1,13 +1,10 @@
 #include "rosa/Runtime.h"
 
-#include <grpcpp/grpcpp.h>
-#include <grpcpp/support/channel_arguments.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -24,33 +21,28 @@
 #include "rosa/context/detail/RegistryConfig.h"
 #include "rosa/context/detail/ServiceGateway.h"
 #include "rosa/context/detail/ServiceHostingManager.h"
-#include "rosa/detail/GrpcCallTrace.h"
-#include "rosa/detail/GrpcClientTransport.h"
-#include "rosa/service/detail/RegistrationServiceGrpcProxy.h"
-#include "rosa/service/detail/ServiceRemoteRuntime.h"
-#include "rosa/service/detail/ServiceResolverGrpcProxy.h"
+#include "rosa/detail/RemoteInterceptors.h"
+#include "rosa/remote/Session.h"
+#include "rosa/service/ServiceResolverClient.h"
+#include "rosa/service/detail/RegistrationServiceClient.h"
 
 namespace rosa {
 namespace {
 
-constexpr auto kRegistryServiceConfig =
-    R"({"methodConfig":[{"name":[{"service":"rosa.service.grpc.RegistrationService"}],"timeout":"5s"}]})";
-
-::std::shared_ptr<::grpc::Channel> createRegistryChannel(const ::std::string& address) {
-    ::grpc::ChannelArguments arguments;
-    arguments.SetServiceConfigJSON(kRegistryServiceConfig);
-    return ::rosa::detail::createTracedGrpcChannel(address, ::grpc::InsecureChannelCredentials(), arguments);
+::rosa::remote::Session openRegistrySession(const ::std::string& address) {
+    ::rosa::remote::SessionOptions options;
+    options.defaultTimeout = ::std::chrono::seconds(5);
+    options.useEnvironmentProxy = false;
+    options.interceptors.push_back(::std::make_shared<::rosa::detail::RpcTraceClientInterceptor>());
+    return ::rosa::remote::Session::openSession(::rosa::detail::makeRemoteEndpoint(address), ::std::move(options));
 }
 
 // The process-local transport behind RuntimeOwner.
 class Runtime final {
    public:
     explicit Runtime(::std::string registryAddress)
-        : clientTransport_(::std::make_shared<::rosa::detail::GrpcClientTransport>()),
-          registryChannel_(createRegistryChannel(registryAddress)),
-          serviceRuntime_(clientTransport_->makeRuntime<::rosa::service::detail::RemoteRuntime>()),
-          serviceResolver_(
-              ::std::make_shared<::rosa::service::detail::ServiceResolverGrpcProxy>(registryChannel_, serviceRuntime_)),
+        : registrySession_(openRegistrySession(registryAddress)),
+          serviceResolver_(::std::make_shared<::rosa::service::ServiceResolverClient>(registrySession_)),
           endpointRouter_(::std::make_shared<::rosa::context::PreferredEndpointRouter>(
               ::std::vector<::rosa::service::EndpointKind>{::rosa::service::EndpointKind::kIceoryx2,
                                                            ::rosa::service::EndpointKind::kGrpc},
@@ -64,12 +56,8 @@ class Runtime final {
         shutdown();
     }
 
-    const ::std::shared_ptr<::grpc::Channel>& registryChannel() const noexcept {
-        return registryChannel_;
-    }
-
-    const ::std::shared_ptr<::rosa::service::detail::RemoteRuntime>& registryRuntime() const noexcept {
-        return serviceRuntime_;
+    const ::rosa::remote::Session& registrySession() const noexcept {
+        return registrySession_;
     }
 
     const ::std::shared_ptr<::rosa::context::ServiceGateway>& gateway() const noexcept {
@@ -82,19 +70,14 @@ class Runtime final {
             return;
         }
 
-        // Release users of the transport first. Their destructors cancel any
-        // outstanding RPCs while the completion queue is still being driven.
+        // Release users of the session first, then close the rosa::remote::Session.
         serviceGateway_.reset();
         endpointRouter_.reset();
         serviceResolver_.reset();
-
-        clientTransport_.reset();
-        registryChannel_.reset();
+        registrySession_.close();
     }
 
-    ::std::shared_ptr<::rosa::detail::GrpcClientTransport> clientTransport_;
-    ::std::shared_ptr<::grpc::Channel> registryChannel_;
-    ::std::shared_ptr<::rosa::service::detail::RemoteRuntime> serviceRuntime_;
+    ::rosa::remote::Session registrySession_;
     ::std::shared_ptr<::rosa::service::ServiceResolver> serviceResolver_;
     ::std::shared_ptr<::rosa::context::EndpointRouter> endpointRouter_;
     ::std::shared_ptr<::rosa::context::ServiceGateway> serviceGateway_;
@@ -109,8 +92,7 @@ class RuntimeOwner final {
         : packageId_(::std::move(packageId)),
           runtime_(::std::make_shared<Runtime>(registryAddress)),
           registrarAdapter_(::std::make_shared<::rosa::context::detail::RegistrarAdapter>(
-              ::std::make_shared<::rosa::service::detail::RegistrationServiceGrpcProxy>(runtime_->registryChannel(),
-                                                                                        runtime_->registryRuntime()))),
+              ::std::make_shared<::rosa::service::detail::RegistrationServiceClient>(runtime_->registrySession()))),
           serviceHostingManager_(::std::make_shared<::rosa::context::detail::ServiceHostingManager>(
               registrarAdapter_, ::std::move(registryAddress),
               ::rosa::context::detail::ServiceHostingManager::AddressResolver{}, ::std::move(advertiseIp))),

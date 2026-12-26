@@ -1,7 +1,5 @@
 #pragma once
 
-#include <grpcpp/grpcpp.h>
-
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -55,24 +53,6 @@ inline ::std::vector<int> grpcDynamicPortCandidates(::std::string_view reservedP
         }
     }
     return candidates;
-}
-
-inline bool addGrpcDynamicListeningPort(::grpc::ServerBuilder& builder, int& boundPort) {
-    // Set ROSA_GRPC_RESERVED_PORTS before process startup (e.g. "50051,50060-50065").
-    static const auto candidates = [] {
-        const auto* reservedPorts = ::std::getenv("ROSA_GRPC_RESERVED_PORTS");
-        return grpcDynamicPortCandidates(reservedPorts ? reservedPorts : "");
-    }();
-    if (candidates.empty()) {
-        return false;
-    }
-    static thread_local ::std::mt19937 generator{::std::random_device{}()};
-    ::std::uniform_int_distribution<::std::size_t> distribution(0, candidates.size() - 1);
-    const int port = candidates[distribution(generator)];
-
-    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
-    builder.AddListeningPort("0.0.0.0:" + ::std::to_string(port), ::grpc::InsecureServerCredentials(), &boundPort);
-    return true;
 }
 
 } // namespace rosa::detail

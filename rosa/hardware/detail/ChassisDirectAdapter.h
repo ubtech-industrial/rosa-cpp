@@ -1,12 +1,5 @@
 #pragma once
 
-// 把板内 direct 底盘（rosa::hardware::direct::Chassis）适配成跨板 RPC 契约
-// rosa::hardware::Chassis，供生成的 ChassisGrpcServantInvoker 使用。
-//
-// 与 direct Chassis 共用同一业务状态：gRPC 服务端只认 domain 契约，
-// 而 navigation-board 的驱动实现的是 direct 契约，两者之间的类型与错误映射集中在
-// 本类。命令直接转发，模式、限速与看门狗仍由 ChassisDirectServant 的基类负责。
-
 #include <async++.h>
 
 #include <atomic>
@@ -18,15 +11,17 @@
 #include <tl/expected.hpp>
 #include <tl/optional.hpp>
 
+#include "rosa/EventEmitter.h"
 #include "rosa/Subscription.h"
-#include "rosa/detail/RemoteStateSource.h"
 #include "rosa/hardware/Chassis.h"
+#include "rosa/hardware/SensorTiming.h"
+#include "rosa/hardware/detail/StatePublisher.h"
 #include "rosa/hardware/direct/Chassis.h"
 
 namespace rosa::hardware::detail {
 
 namespace conversion {
-::rosa::hardware::ChassisDeviceInfo mapDeviceInfo(const ::rosa::hardware::direct::ChassisDeviceInfo& info);
+::rosa::hardware::ChassisDescriptor mapDescriptor(const ::rosa::hardware::direct::ChassisDescriptor& info);
 ::rosa::hardware::ChassisStatus mapStatus(const ::rosa::hardware::direct::ChassisStatus& status);
 ::rosa::hardware::Odometry mapOdometry(const ::rosa::hardware::direct::Odometry& odometry);
 } // namespace conversion
@@ -39,43 +34,43 @@ class ChassisDirectAdapter final : public ::rosa::hardware::Chassis {
     ChassisDirectAdapter(const ChassisDirectAdapter&) = delete;
     ChassisDirectAdapter& operator=(const ChassisDirectAdapter&) = delete;
 
-    ::async::task<::tl::expected<::rosa::hardware::ChassisDeviceInfo, ::rosa::Failure<::rosa::TransportError>>>
-    getDeviceInfo() override;
+    ::rosa::StateView<::rosa::hardware::ChassisStatus, ::rosa::remote::TransportError> status() const override;
+    ::rosa::StateView<::rosa::hardware::Odometry, ::rosa::remote::TransportError> odometry() const override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::DriveError, ::rosa::TransportError>>> drive(
-        ::rosa::hardware::ChassisVelocity velocity,
-        ::tl::optional<::std::chrono::duration<int64_t, ::std::nano>> watchdogTimeout) override;
+    ::async::task<
+        ::tl::expected<::rosa::hardware::ChassisDescriptor, ::rosa::ErrorInfo<::rosa::remote::TransportError>>>
+    queryDescriptor() const override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> stop() override;
+    ::async::task<::tl::expected<
+        void, ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::hardware::ChassisError, ::rosa::remote::TransportError>>>>
+    drive(::rosa::spatial::Twist2 velocity, ::tl::optional<::std::chrono::nanoseconds> watchdogTimeout) override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::FreeDriveError, ::rosa::TransportError>>>
-    enterFreeDrive() override;
+    ::async::task<::tl::expected<
+        void, ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::hardware::ChassisError, ::rosa::remote::TransportError>>>>
+    stopControlled() override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ParkError, ::rosa::TransportError>>> park()
-        override;
+    ::async::task<::tl::expected<
+        void, ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::hardware::ChassisError, ::rosa::remote::TransportError>>>>
+    setDriveMode(::rosa::hardware::ChassisDriveMode mode) override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::TransportError>>> estop() override;
+    ::async::task<::tl::expected<
+        void, ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::hardware::ChassisError, ::rosa::remote::TransportError>>>>
+    resetOdometry(::tl::optional<::rosa::spatial::Pose2> newPose) override;
 
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetEstopError, ::rosa::TransportError>>>
-    resetEstop() override;
-
-    ::async::task<::tl::expected<void, ::rosa::Failure<::rosa::hardware::ResetOdometryError, ::rosa::TransportError>>>
-    resetOdometry(::tl::optional<::rosa::geometry::Pose> newPose) override;
-
-    ::rosa::StateView<::rosa::hardware::ChassisStatus, ::rosa::Issue<::rosa::TransportError>> observeStatus() override;
-
-    ::rosa::StateView<::rosa::hardware::Odometry, ::rosa::Issue<::rosa::TransportError>> observeOdometry() override;
+    using TimedOdometry = ::rosa::hardware::TimedSensorSample<::rosa::hardware::Odometry>;
+    ::rosa::EventStream<TimedOdometry, ::rosa::remote::TransportError> subscribeOdometryWithTiming() const {
+        return timedOdometry_.stream();
+    }
 
    private:
     using DirectStatusSnapshot =
-        ::rosa::StateSnapshot<::rosa::hardware::direct::ChassisStatus, ::rosa::Issue<::rosa::TransportError>>;
-    using StatusSnapshot =
-        ::rosa::StateSnapshot<::rosa::hardware::ChassisStatus, ::rosa::Issue<::rosa::TransportError>>;
-    using OdometrySnapshot = ::rosa::StateSnapshot<::rosa::hardware::Odometry, ::rosa::Issue<::rosa::TransportError>>;
+        ::rosa::StateSnapshot<::rosa::hardware::direct::ChassisStatus, ::rosa::remote::TransportError>;
+    using StatusSnapshot = ::rosa::StateSnapshot<::rosa::hardware::ChassisStatus, ::rosa::remote::TransportError>;
+    using OdometrySnapshot = ::rosa::StateSnapshot<::rosa::hardware::Odometry, ::rosa::remote::TransportError>;
     using StatusSource =
-        ::rosa::detail::RemoteStateSource<::rosa::hardware::ChassisStatus, ::rosa::Issue<::rosa::TransportError>>;
+        ::rosa::hardware::detail::StatePublisher<::rosa::hardware::ChassisStatus, ::rosa::remote::TransportError>;
     using OdometrySource =
-        ::rosa::detail::RemoteStateSource<::rosa::hardware::Odometry, ::rosa::Issue<::rosa::TransportError>>;
+        ::rosa::hardware::detail::StatePublisher<::rosa::hardware::Odometry, ::rosa::remote::TransportError>;
 
     void publishStatus(const DirectStatusSnapshot& snapshot);
     void odometryLoop();
@@ -84,13 +79,8 @@ class ChassisDirectAdapter final : public ::rosa::hardware::Chassis {
     std::shared_ptr<::rosa::hardware::direct::Chassis> servant_;
     StatusSource status_;
     OdometrySource odometry_;
-    // The adapter continuously consumes the direct state/odometry for its
-    // lifetime; retain their latest snapshots for late public subscribers.
-    ::rosa::Subscription statusKeepAlive_;
-    ::rosa::Subscription odometryKeepAlive_;
-    // Keep the SHM feed alive until its subscription has been cancelled.
+    ::rosa::EventEmitter<TimedOdometry, ::rosa::remote::TransportError> timedOdometry_;
     ::rosa::hardware::direct::ChassisStatusView directStatusView_;
-    // 声明在 source 之后，析构时先取消订阅。
     ::rosa::Subscription status_subscription_;
 
     std::mutex odometry_mutex_;

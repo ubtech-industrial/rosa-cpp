@@ -1,9 +1,11 @@
 /** @brief Tracks direct child Skill status through ROSA's public observation API. */
 #pragma once
 
+#include <rosa/ErrorHandling.h>
 #include <rosa/StateView.h>
 #include <rosa/behavior/Skill.h>
 #include <rosa/behavior/SkillLifecycle.h>
+#include <rosa/remote/TransportError.h>
 
 #include <chrono>
 #include <memory>
@@ -15,7 +17,7 @@
 namespace behavior {
 
 struct ChildExecutionSnapshot {
-    rosa::behavior::SkillState state{rosa::behavior::SkillState::kPending};
+    rosa::behavior::SkillExecutionState state{rosa::behavior::SkillExecutionState::kStarting};
     tl::optional<rosa::behavior::JsonDocument> progress;
     tl::optional<rosa::behavior::JsonDocument> terminalResult;
 };
@@ -36,8 +38,9 @@ class ChildExecutionTracker final {
     void cancel();
 
    private:
-    using ChildView = rosa::StateView<rosa::behavior::SkillStatus,
-                                      rosa::Issue<rosa::behavior::ChildSkillObservationError, rosa::TransportError>>;
+    using ChildView =
+        rosa::StateView<rosa::behavior::SkillExecutionStatus,
+                        rosa::ErrorSet<rosa::behavior::SkillExecutionError, rosa::remote::TransportError>>;
 
     struct Observation;
     std::shared_ptr<Observation> observationFor(const std::string& executionId) const;

@@ -2,10 +2,6 @@
 
 #include <utility>
 
-#include "rosa/hardware/detail/CameraServiceDirectAdapter.h"
-#include "rosa/hardware/detail/HardwarePublicationHosts.h"
-#include "rosa/hardware/direct/detail/CameraServiceIceoryx2Host.h"
-
 namespace rosa::detail {
 
 ::tl::expected<HostedServices, ::rosa::RegisterFailure>

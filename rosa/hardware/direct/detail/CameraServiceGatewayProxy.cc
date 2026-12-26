@@ -61,8 +61,6 @@ struct CameraServiceGatewayProxy::Impl {
           selector(::std::move(selector)) {
     }
 
-    // The interface's capabilities share one resolved proxy: the first call
-    // resolves it, later calls reuse it, and it is released with the facade.
     ::tl::expected<::std::shared_ptr<Service>, GatewayFailure> target() const {
         ::std::lock_guard<::std::mutex> lock(mutex);
         if (!target_) {
@@ -92,199 +90,75 @@ CameraServiceGatewayProxy::CameraServiceGatewayProxy(::std::shared_ptr<::rosa::c
 
 CameraServiceGatewayProxy::~CameraServiceGatewayProxy() = default;
 
-::tl::expected<::std::vector<CameraDeviceInfo>, CameraFailure> CameraServiceGatewayProxy::listCameras() {
-    using Result = ::tl::expected<::std::vector<CameraDeviceInfo>, CameraFailure>;
+::tl::expected<::std::vector<CameraDescriptor>, CameraFailure> CameraServiceGatewayProxy::listDescriptors() const {
+    using Result = ::tl::expected<::std::vector<CameraDescriptor>, CameraFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->listCameras();
+    return (*target)->listDescriptors();
 }
 
-::tl::expected<::std::vector<::std::string>, CameraFailure> CameraServiceGatewayProxy::listCameraIds() {
-    using Result = ::tl::expected<::std::vector<::std::string>, CameraFailure>;
+::tl::expected<::tl::optional<CameraDescriptor>, CameraFailure> CameraServiceGatewayProxy::queryDescriptor(
+    ::std::string_view cameraId) const {
+    using Result = ::tl::expected<::tl::optional<CameraDescriptor>, CameraFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->listCameraIds();
+    return (*target)->queryDescriptor(cameraId);
 }
 
-::tl::expected<::tl::optional<CameraDeviceInfo>, CameraFailure> CameraServiceGatewayProxy::getDeviceInfo(
-    ::std::string_view cameraId) {
-    using Result = ::tl::expected<::tl::optional<CameraDeviceInfo>, CameraFailure>;
+::tl::expected<CameraStatusView, CameraOpFailure> CameraServiceGatewayProxy::observeStatus(
+    ::std::string_view cameraId) const {
+    using Result = ::tl::expected<CameraStatusView, CameraOpFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->getDeviceInfo(cameraId);
-}
-
-CameraControlResult CameraServiceGatewayProxy::open(::std::string_view cameraId) {
-    using Result = CameraControlResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->open(cameraId);
-}
-
-::tl::expected<void, CameraFailure> CameraServiceGatewayProxy::close(::std::string_view cameraId) {
-    using Result = ::tl::expected<void, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->close(cameraId);
-}
-
-::tl::expected<CameraStatusView, CameraFailure> CameraServiceGatewayProxy::observeStatus(::std::string_view cameraId) {
-    using Result = ::tl::expected<CameraStatusView, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
     return (*target)->observeStatus(cameraId);
 }
 
-StreamControlResult CameraServiceGatewayProxy::startStreams(::std::string_view cameraId,
-                                                            gsl::span<const ::std::string_view> streamIds) {
-    using Result = StreamControlResult;
+::tl::expected<CameraCalibrationView, CameraOpFailure> CameraServiceGatewayProxy::observeCalibration(
+    ::std::string_view cameraId) const {
+    using Result = ::tl::expected<CameraCalibrationView, CameraOpFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->startStreams(cameraId, streamIds);
+    return (*target)->observeCalibration(cameraId);
 }
 
-::tl::expected<void, CameraFailure> CameraServiceGatewayProxy::stopStreams(
-    ::std::string_view cameraId, gsl::span<const ::std::string_view> streamIds) {
-    using Result = ::tl::expected<void, CameraFailure>;
+::tl::expected<CameraFrameStream, CameraOpFailure> CameraServiceGatewayProxy::observeFrames(
+    ::std::string_view cameraId, gsl::span<const ::std::string_view> streamIds) const {
+    using Result = ::tl::expected<CameraFrameStream, CameraOpFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->stopStreams(cameraId, streamIds);
+    return (*target)->observeFrames(cameraId, streamIds);
 }
 
-::tl::expected<void, CameraFailure> CameraServiceGatewayProxy::stopAllStreams(::std::string_view cameraId) {
-    using Result = ::tl::expected<void, CameraFailure>;
+::tl::expected<CameraFrameSet, CameraOpFailure> CameraServiceGatewayProxy::captureFrames(
+    ::std::string_view cameraId, gsl::span<const ::std::string_view> streamIds,
+    ::tl::optional<::std::chrono::nanoseconds> timeout) const {
+    using Result = ::tl::expected<CameraFrameSet, CameraOpFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->stopAllStreams(cameraId);
-}
-
-CaptureResult CameraServiceGatewayProxy::captureFrame(::std::string_view cameraId, ::std::string_view streamId,
-                                                      ::std::chrono::nanoseconds timeout) {
-    using Result = CaptureResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->captureFrame(cameraId, streamId, timeout);
-}
-
-CapturesResult CameraServiceGatewayProxy::captureFrames(::std::string_view cameraId,
-                                                        gsl::span<const ::std::string_view> streamIds,
-                                                        ::std::chrono::nanoseconds timeout) {
-    using Result = CapturesResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
     return (*target)->captureFrames(cameraId, streamIds, timeout);
 }
 
-::tl::expected<::rosa::direct::Reader<CameraFrame>, CameraFailure> CameraServiceGatewayProxy::streamFrames(
-    ::std::string_view cameraId, ::std::string_view streamId) {
-    using Result = ::tl::expected<::rosa::direct::Reader<CameraFrame>, CameraFailure>;
+::tl::expected<StreamProfile, CameraOpFailure> CameraServiceGatewayProxy::queryStreamProfile(
+    ::std::string_view cameraId, ::std::string_view streamId) const {
+    using Result = ::tl::expected<StreamProfile, CameraOpFailure>;
     const auto target = impl_->target();
-    if (!target) {
+    if (!target)
         return routeFailure<Result>(target.error());
-    }
-    return (*target)->streamFrames(cameraId, streamId);
+    return (*target)->queryStreamProfile(cameraId, streamId);
 }
 
-::tl::expected<::std::vector<StreamProfile>, CameraFailure> CameraServiceGatewayProxy::listSupportedStreamProfiles(
-    ::std::string_view cameraId) {
-    using Result = ::tl::expected<::std::vector<StreamProfile>, CameraFailure>;
+CameraResult CameraServiceGatewayProxy::setStreamProfile(::std::string_view cameraId, ::std::string_view streamId,
+                                                         const StreamProfile& profile) {
     const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->listSupportedStreamProfiles(cameraId);
-}
-
-::tl::expected<::tl::optional<StreamProfile>, CameraFailure> CameraServiceGatewayProxy::getStreamProfile(
-    ::std::string_view cameraId, ::std::string_view streamId) {
-    using Result = ::tl::expected<::tl::optional<StreamProfile>, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->getStreamProfile(cameraId, streamId);
-}
-
-StreamProfileResult CameraServiceGatewayProxy::setStreamProfile(::std::string_view cameraId,
-                                                                const StreamProfile& profile) {
-    using Result = StreamProfileResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->setStreamProfile(cameraId, profile);
-}
-
-::tl::expected<StreamSettingsView, CameraFailure> CameraServiceGatewayProxy::observeStreamSettings(
-    ::std::string_view cameraId, ::std::string_view streamId) {
-    using Result = ::tl::expected<StreamSettingsView, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->observeStreamSettings(cameraId, streamId);
-}
-
-StreamSettingsResult CameraServiceGatewayProxy::setStreamSettings(::std::string_view cameraId,
-                                                                  const StreamSettings& settings) {
-    using Result = StreamSettingsResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->setStreamSettings(cameraId, settings);
-}
-
-::tl::expected<::std::vector<CameraCalibration>, CameraFailure> CameraServiceGatewayProxy::listCalibrations(
-    ::std::string_view cameraId) {
-    using Result = ::tl::expected<::std::vector<CameraCalibration>, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->listCalibrations(cameraId);
-}
-
-::tl::expected<CameraCalibrationView, CameraFailure> CameraServiceGatewayProxy::observeCalibration(
-    ::std::string_view cameraId, ::std::string_view streamId) {
-    using Result = ::tl::expected<CameraCalibrationView, CameraFailure>;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->observeCalibration(cameraId, streamId);
-}
-
-CalibrationResult CameraServiceGatewayProxy::setCalibration(::std::string_view cameraId,
-                                                            const CameraCalibration& calibration) {
-    using Result = CalibrationResult;
-    const auto target = impl_->target();
-    if (!target) {
-        return routeFailure<Result>(target.error());
-    }
-    return (*target)->setCalibration(cameraId, calibration);
+    if (!target)
+        return routeFailure<CameraResult>(target.error());
+    return (*target)->setStreamProfile(cameraId, streamId, profile);
 }
 
 } // namespace rosa::hardware::direct::detail

@@ -65,7 +65,7 @@ namespace rosa::context {
 }
 
 ServiceGatewayFailure ServiceGateway::mapResolverFailure(
-    const ::rosa::Failure<::rosa::service::ResolveError, ::rosa::TransportError>& failure) {
+    const ::rosa::ErrorInfo<::rosa::ErrorSet<::rosa::service::ResolveError, ::rosa::remote::TransportError>>& failure) {
     return failure.visit([&failure](const auto reason) {
         using Reason = ::std::decay_t<decltype(reason)>;
         ServiceGatewayError mapped = ServiceGatewayError::kInternal;
@@ -75,14 +75,11 @@ ServiceGatewayFailure ServiceGateway::mapResolverFailure(
             }
         } else {
             switch (reason) {
-            case ::rosa::TransportError::kCancelled:
-            case ::rosa::TransportError::kDeadlineExceeded:
-            case ::rosa::TransportError::kResourceExhausted:
-            case ::rosa::TransportError::kUnavailable:
+            case ::rosa::remote::TransportError::kCanceled:
+            case ::rosa::remote::TransportError::kTimeout:
+            case ::rosa::remote::TransportError::kOverloaded:
+            case ::rosa::remote::TransportError::kDisconnected:
                 mapped = ServiceGatewayError::kUnavailable;
-                break;
-            case ::rosa::TransportError::kNotFound:
-                mapped = ServiceGatewayError::kNotFound;
                 break;
             default:
                 mapped = ServiceGatewayError::kInternal;

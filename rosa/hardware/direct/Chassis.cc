@@ -3,8 +3,8 @@
 namespace rosa::hardware::direct {
 
 bool Odometry::valid() const noexcept {
-    return frameId.valid() && childFrameId.valid() && ::rosa::geometry::direct::finite(pose) &&
-           ::rosa::geometry::direct::finite(twist);
+    return validUptime(sampledAt) && frameId.isValid() && childFrameId.isValid() &&
+           ::rosa::spatial::direct::finite(pose) && ::rosa::spatial::direct::finite(twist);
 }
 
 } // namespace rosa::hardware::direct

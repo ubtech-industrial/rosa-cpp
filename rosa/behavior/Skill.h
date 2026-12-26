@@ -24,7 +24,7 @@ namespace rosa::behavior {
 // Skill code should use SkillContext directly.
 using SkillExecutionContext = SkillContext;
 using SkillExecutionReportingError = SkillReportingError;
-using SkillDuration = ::std::chrono::duration<int64_t, ::std::nano>;
+using SkillDuration = ::std::chrono::nanoseconds;
 
 class Skill {
    protected:
@@ -48,30 +48,35 @@ class Skill {
     // execution context through these calls; callers cannot invoke lifecycle
     // hooks directly through the public Skill API.
     void hostStart(SkillContext& context, ::tl::optional<JsonDocument> instruction);
-    void hostRestore(SkillContext& context, ::tl::optional<JsonDocument> instruction, JsonDocument checkpoint);
-    SkillDuration hostPause(SkillContext& context);
+    SkillResumeReadiness hostRestore(SkillContext& context, ::tl::optional<JsonDocument> instruction,
+                                     JsonDocument checkpoint);
+    void hostPause(SkillContext& context, SkillPauseBoundary boundary);
     void hostResume(SkillContext& context);
-    SkillDuration hostStop(SkillContext& context);
-    void hostEStop(SkillContext& context, bool pausedOrStopped);
+    void hostStop(SkillContext& context, SkillStopMode mode);
+    ::tl::optional<SkillResumeReadiness> hostEStop(SkillContext& context, SkillEStopOutcome outcome);
 
     SkillContext& hostExecutionContext() const;
 
    protected:
-    // Start and resume are intentionally no-op defaults.  A concrete Skill
+    // Start, restore and resume have default implementations.  A concrete Skill
     // only needs to override them when it has work specific to that phase.
     virtual void onStart(SkillContext& /* context */, ::tl::optional<JsonDocument> /* instruction */) {
     }
-    virtual void onRestore(SkillContext& /* context */, ::tl::optional<JsonDocument> /* instruction */,
-                           JsonDocument /* checkpoint */) {
+    virtual SkillResumeReadiness onRestore(SkillContext& /* context */, ::tl::optional<JsonDocument> /* instruction */,
+                                           JsonDocument /* checkpoint */) {
+        return SkillResumeReadiness::kReady;
     }
     virtual void onResume(SkillContext& /* context */) {
     }
 
-    // Pause, stop and emergency stop are safety decisions owned by the
-    // concrete Skill and therefore must be implemented explicitly.
-    virtual SkillDuration onPause(SkillContext& context) = 0;
-    virtual SkillDuration onStop(SkillContext& context) = 0;
-    virtual void onEStop(SkillContext& context, bool pausedOrStopped) = 0;
+    // A Skill may override lifecycle hooks when it has phase-specific work.
+    // The default pause/stop hooks fail fast rather than falsely acknowledging
+    // completion; the Host turns uncaught callback exceptions into a failure.
+    virtual void onPause(SkillContext& context, SkillPauseBoundary boundary);
+    virtual void onStop(SkillContext& context, SkillStopMode mode);
+    // Returning none preserves the fail-safe intervention requirement when an
+    // emergency stop leaves the execution paused.
+    virtual ::tl::optional<SkillResumeReadiness> onEStop(SkillContext& context, SkillEStopOutcome outcome);
 
     virtual SkillContext& executionContext() const;
 
@@ -85,10 +90,23 @@ class Skill {
 } // namespace rosa::behavior
 
 namespace rosa {
+namespace detail {
+
+template <typename... Reasons>
+struct ErrorOf {
+    using type = ErrorInfo<ErrorSet<Reasons...>>;
+};
+
+template <typename Reason>
+struct ErrorOf<Reason> {
+    using type = ErrorInfo<Reason>;
+};
+
+} // namespace detail
 
 // Compatibility for hand-written host code that still spells the unified
-// typed failure value as Error.  Both names instantiate Failure.
+// typed failure value as Error.
 template <typename... Reasons>
-using Error = Failure<Reasons...>;
+using Error = typename detail::ErrorOf<Reasons...>::type;
 
 } // namespace rosa

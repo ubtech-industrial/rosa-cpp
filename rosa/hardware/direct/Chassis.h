@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
 #include <chrono>
@@ -8,251 +7,197 @@
 #include <string_view>
 #include <tl/expected.hpp>
 #include <tl/optional.hpp>
+#include <type_traits>
+#include <unordered_set>
 
 #include "rosa/ErrorHandling.h"
 #include "rosa/StateView.h"
-#include "rosa/direct/Lease.h"
-#include "rosa/direct/Reader.h"
-#include "rosa/direct/Values.h"
-#include "rosa/geometry/direct/Geometry.h"
+#include "rosa/direct/Layout.h"
+#include "rosa/direct/Payload.h"
 #include "rosa/hardware/direct/Common.h"
+#include "rosa/hardware/direct/DirectChannel.h"
+#include "rosa/remote/TransportError.h"
+#include "rosa/spatial/direct/Geometry.h"
 
-// The on-board mobile base, with odometry kept in transport-owned memory end
-// to end. Same vocabulary as rosa/hardware/Chassis.h (the cross-board RPC
-// contract), without depending on it: every call is synchronous, odometry
-// arrives as leases the chassis wrote in place, the low-rate status is a
-// StateView.
+// On-board wheeled chassis with zero-copy odometry in transport-owned memory.
+// Same vocabulary as rosa/hardware/Chassis.h (the cross-board RPC contract),
+// without depending on it.
 namespace rosa::hardware::direct {
 
 // Same names and values as in rosa/hardware/Chassis.h; checked by the contract tests.
-enum class ChassisKinematicType {
-    kDifferential = 0,
-    kOmnidirectional = 1,
-    kMecanum = 2,
-    kAckermann = 3,
+enum class ChassisState {
+    kStandby = 0,
+    kActive = 1,
+    kSafetyStopActive = 2,
+    kFaulted = 3,
 };
-// Empty for a value that is not an enumerator.
-inline constexpr std::string_view toString(ChassisKinematicType value) noexcept {
+inline constexpr std::string_view toString(ChassisState value) noexcept {
     switch (value) {
-    case ChassisKinematicType::kDifferential:
-        return "Differential";
-    case ChassisKinematicType::kOmnidirectional:
-        return "Omnidirectional";
-    case ChassisKinematicType::kMecanum:
-        return "Mecanum";
-    case ChassisKinematicType::kAckermann:
-        return "Ackermann";
-    }
-    return {};
-}
-// Differential and Ackermann bases cannot strafe.
-inline constexpr bool holonomic(ChassisKinematicType value) noexcept {
-    return value == ChassisKinematicType::kOmnidirectional || value == ChassisKinematicType::kMecanum;
-}
-
-enum class DriveError {
-    kEStopped = 0,
-    kFaulted = 1,
-    kVelocityOutOfLimit = 2,
-    kNonHolonomicConstraintViolation = 3,
-};
-inline constexpr std::string_view toString(DriveError value) noexcept {
-    switch (value) {
-    case DriveError::kEStopped:
-        return "EStopped";
-    case DriveError::kFaulted:
-        return "Faulted";
-    case DriveError::kVelocityOutOfLimit:
-        return "VelocityOutOfLimit";
-    case DriveError::kNonHolonomicConstraintViolation:
-        return "NonHolonomicConstraintViolation";
-    }
-    return {};
-}
-
-enum class FreeDriveError {
-    kEStopped = 0,
-    kFaulted = 1,
-};
-inline constexpr std::string_view toString(FreeDriveError value) noexcept {
-    switch (value) {
-    case FreeDriveError::kEStopped:
-        return "EStopped";
-    case FreeDriveError::kFaulted:
+    case ChassisState::kStandby:
+        return "Standby";
+    case ChassisState::kActive:
+        return "Active";
+    case ChassisState::kSafetyStopActive:
+        return "SafetyStopActive";
+    case ChassisState::kFaulted:
         return "Faulted";
     }
     return {};
 }
 
-enum class ParkError {
-    kMoving = 0,
-    kFaulted = 1,
-};
-inline constexpr std::string_view toString(ParkError value) noexcept {
-    switch (value) {
-    case ParkError::kMoving:
-        return "Moving";
-    case ParkError::kFaulted:
-        return "Faulted";
-    }
-    return {};
-}
-
-enum class ResetEstopError {
-    kEstopPhysicalActive = 0,
-    kFaulted = 1,
-};
-inline constexpr std::string_view toString(ResetEstopError value) noexcept {
-    switch (value) {
-    case ResetEstopError::kEstopPhysicalActive:
-        return "EstopPhysicalActive";
-    case ResetEstopError::kFaulted:
-        return "Faulted";
-    }
-    return {};
-}
-
-enum class ResetOdometryError {
-    kFaulted = 0,
-};
-inline constexpr std::string_view toString(ResetOdometryError value) noexcept {
-    switch (value) {
-    case ResetOdometryError::kFaulted:
-        return "Faulted";
-    }
-    return {};
-}
-
-enum class ChassisMode {
-    kAutonomous = 0,
+enum class ChassisDriveMode {
+    kPowered = 0,
     kFreeDrive = 1,
     kParked = 2,
-    kEStopped = 3,
 };
-inline constexpr std::string_view toString(ChassisMode value) noexcept {
+inline constexpr std::string_view toString(ChassisDriveMode value) noexcept {
     switch (value) {
-    case ChassisMode::kAutonomous:
-        return "Autonomous";
-    case ChassisMode::kFreeDrive:
+    case ChassisDriveMode::kPowered:
+        return "Powered";
+    case ChassisDriveMode::kFreeDrive:
         return "FreeDrive";
-    case ChassisMode::kParked:
+    case ChassisDriveMode::kParked:
         return "Parked";
-    case ChassisMode::kEStopped:
-        return "EStopped";
     }
     return {};
 }
 
-// Transport limit of the chassis id; a longer one is rejected when served.
-inline constexpr size_t kMaxChassisIdLength = 48;
-
-struct ChassisDeviceInfo {
-    std::string chassisId{};
-    ChassisKinematicType kinematicType{};
-    // m/s, m/s (0 for a non-holonomic base) and rad/s.
-    double maxLinearSpeedX{};
-    double maxLinearSpeedY{};
-    double maxAngularSpeedZ{};
-    // Meters.
-    ::tl::optional<double> wheelBase{};
-    ::tl::optional<double> trackWidth{};
+enum class DriveKinematics {
+    kDifferential = 0,
+    kHolonomic = 1,
 };
+inline constexpr std::string_view toString(DriveKinematics value) noexcept {
+    switch (value) {
+    case DriveKinematics::kDifferential:
+        return "Differential";
+    case DriveKinematics::kHolonomic:
+        return "Holonomic";
+    }
+    return {};
+}
 
-// Base frame, REP 103: x forward (m/s), y left (m/s), z counter-clockwise yaw rate (rad/s).
-struct ChassisVelocity {
-    double linearX{};
-    double linearY{};
-    double angularZ{};
+enum class ChassisCapability {
+    kFreeDrive = 0,
+    kParkingBrake = 1,
+};
+inline constexpr std::string_view toString(ChassisCapability value) noexcept {
+    switch (value) {
+    case ChassisCapability::kFreeDrive:
+        return "FreeDrive";
+    case ChassisCapability::kParkingBrake:
+        return "ParkingBrake";
+    }
+    return {};
+}
+
+enum class ChassisError {
+    kSafetyStopActive = 0,
+    kHardwareFault = 1,
+    kInvalidParameters = 2,
+    kParameterOutOfRange = 3,
+    kNonHolonomicConstraintViolation = 4,
+    kUnsupportedCapability = 5,
+    kChassisMoving = 6,
+    kInvalidDriveMode = 7,
+    kControlConflict = 8,
+    kUnknown = 9,
+};
+inline constexpr std::string_view toString(ChassisError value) noexcept {
+    switch (value) {
+    case ChassisError::kSafetyStopActive:
+        return "SafetyStopActive";
+    case ChassisError::kHardwareFault:
+        return "HardwareFault";
+    case ChassisError::kInvalidParameters:
+        return "InvalidParameters";
+    case ChassisError::kParameterOutOfRange:
+        return "ParameterOutOfRange";
+    case ChassisError::kNonHolonomicConstraintViolation:
+        return "NonHolonomicConstraintViolation";
+    case ChassisError::kUnsupportedCapability:
+        return "UnsupportedCapability";
+    case ChassisError::kChassisMoving:
+        return "ChassisMoving";
+    case ChassisError::kInvalidDriveMode:
+        return "InvalidDriveMode";
+    case ChassisError::kControlConflict:
+        return "ControlConflict";
+    case ChassisError::kUnknown:
+        return "Unknown";
+    }
+    return {};
+}
+
+struct ChassisDescriptor {
+    DriveKinematics kinematics{};
+    std::string baseFrameId{};
+    std::string odometryFrameId{};
+    double maxLinearXMeterPerSec{};
+    double maxLinearYMeterPerSec{};
+    double maxAngularZRadPerSec{};
+    std::chrono::nanoseconds defaultWatchdogTimeout{};
+    std::unordered_set<ChassisCapability> supportedCapabilities{};
 };
 
 struct ChassisStatus {
-    WallTimestamp timestamp{};
-    ChassisMode mode{};
+    Uptime sampledAt{};
+    ChassisState state{};
+    ChassisDriveMode driveMode{};
     bool moving{};
-    bool estop{};
-    bool fault{};
 };
 
-// One dead-reckoning estimate in transport memory, as nav_msgs/Odometry.
-// Readers get it as `const Odometry` through a Lease; the chassis fills it in
-// place through a Loan.
+// One dead-reckoning odometry estimate in transport memory (nav_msgs/Odometry).
 struct Odometry {
-    WallTimestamp timestamp{};
-    // Typically `odom`.
+    Odometry() noexcept {
+    }
+    Uptime sampledAt{};
     FrameId frameId{};
-    // Typically `base_link` or `base_footprint`.
     FrameId childFrameId{};
-    // Relative to frameId.
-    ::rosa::geometry::direct::PoseWithCovariance pose{};
-    // In childFrameId.
-    ::rosa::geometry::direct::TwistWithCovariance twist{};
-    // Frame ids within their capacity and every number finite.
+    ::rosa::spatial::direct::Pose3WithCovariance pose{};
+    ::rosa::spatial::direct::Twist3WithCovariance twist{};
+
     bool valid() const noexcept;
 };
 
-using ChassisFailure = Failure<TransportError>;
-using DriveResult = ::tl::expected<void, Failure<DriveError, TransportError>>;
-using FreeDriveResult = ::tl::expected<void, Failure<FreeDriveError, TransportError>>;
-using ParkResult = ::tl::expected<void, Failure<ParkError, TransportError>>;
-using ResetEstopResult = ::tl::expected<void, Failure<ResetEstopError, TransportError>>;
-using ResetOdometryResult = ::tl::expected<void, Failure<ResetOdometryError, TransportError>>;
-// The status changes rarely and is copied: snapshot() is the latest value
-// (stale with the reason while the chassis is unreachable), observe() follows
-// changes.
-using ChassisStatusView = ::rosa::StateView<ChassisStatus, ::rosa::Issue<TransportError>>;
+using ChassisFailure = ::rosa::ErrorInfo<::rosa::remote::TransportError>;
+using ChassisOpFailure = ::rosa::ErrorInfo<::rosa::ErrorSet<ChassisError, ::rosa::remote::TransportError>>;
+using ChassisResult = ::tl::expected<void, ChassisOpFailure>;
+using ChassisStatusView = ::rosa::StateView<ChassisStatus, ::rosa::remote::TransportError>;
 
-// The robot's single mobile base. Thread-safe; the calls that act on the base
-// are serialized. Readers and leases stay valid after the chassis object is
-// destroyed. While the chassis is not there, every call fails with kUnavailable.
-//
-//            drive                 park (not moving)
-//   Parked ────────► Autonomous ──────────────────► Parked
-//     │ ▲  enterFreeDrive │ ▲ drive / stop
-//     │ └── park ──── FreeDrive
-//     └──── any ── estop / physical button ──► EStopped ── resetEstop ──► Parked
+// The on-board wheeled chassis. Thread-safe; commands are serialized. Readers,
+// leases and views stay valid after the interface object is destroyed.
 class Chassis {
    protected:
     Chassis() = default;
 
    public:
     using FailureType = ChassisFailure;
+    using OpFailureType = ChassisOpFailure;
     Chassis(const Chassis&) = delete;
     Chassis& operator=(const Chassis&) = delete;
     Chassis(Chassis&&) = delete;
     Chassis& operator=(Chassis&&) = delete;
     virtual ~Chassis() = default;
 
-    virtual ::tl::expected<ChassisDeviceInfo, FailureType> getDeviceInfo() = 0;
-    // Takes the base out of Parked or FreeDrive into Autonomous. Without a
-    // further drive within watchdogTimeout (nullopt: the chassis' default),
-    // the chassis stops as by stop(). kInvalidArgument for a timeout that is
-    // not positive. kNonHolonomicConstraintViolation for linearY on a base
-    // that cannot strafe, kVelocityOutOfLimit for a component beyond the
-    // device's limits or not finite.
-    virtual DriveResult drive(const ChassisVelocity& velocity,
-                              ::tl::optional<std::chrono::nanoseconds> watchdogTimeout = ::tl::nullopt) = 0;
-    // Decelerates to zero and holds it with the drives active; from FreeDrive
-    // it re-engages the drives into Autonomous. Parked and EStopped are left
-    // as they are.
-    virtual ::tl::expected<void, FailureType> stop() = 0;
-    virtual FreeDriveResult enterFreeDrive() = 0;
-    // From EStopped it succeeds and leaves the base emergency stopped.
-    virtual ParkResult park() = 0;
-    virtual ::tl::expected<void, FailureType> estop() = 0;
-    // Back to Parked; succeeds without acting when not emergency stopped.
-    virtual ResetEstopResult resetEstop() = 0;
-    // nullopt resets to the origin; kInvalidArgument for a pose that is not
-    // finite or an orientation of zero norm.
-    virtual ResetOdometryResult resetOdometry(
-        const ::tl::optional<::rosa::geometry::direct::Pose>& newPose = ::tl::nullopt) = 0;
-    // The snapshot is current from the first value the chassis publishes.
-    virtual ::tl::expected<ChassisStatusView, FailureType> observeStatus() = 0;
-    // Every estimate from now on, in order, read in place.
-    virtual ::tl::expected<::rosa::direct::Reader<Odometry>, FailureType> observeOdometry() = 0;
-    // The estimate the chassis wrote last, read in place; an empty Lease when
-    // it wrote none since it was served. A proxy learns of the first write
-    // from the status, so a call right after it may still find none.
-    virtual ::tl::expected<::rosa::direct::Lease<Odometry>, FailureType> getLatestOdometry() = 0;
+    virtual ::tl::expected<ChassisDescriptor, FailureType> queryDescriptor() const = 0;
+    virtual ChassisResult drive(const ::rosa::spatial::direct::Twist2& velocity,
+                                ::tl::optional<std::chrono::nanoseconds> watchdogTimeout = ::tl::nullopt) = 0;
+    virtual ChassisResult stopControlled() = 0;
+    virtual ChassisResult setDriveMode(ChassisDriveMode mode) = 0;
+    virtual ChassisResult resetOdometry(
+        const ::tl::optional<::rosa::spatial::direct::Pose2>& newPose = ::tl::nullopt) = 0;
+    virtual ::tl::expected<ChassisStatusView, FailureType> observeStatus() const = 0;
+    // Retained history-1 stream: call latestRetained() for the latest snapshot
+    // and read()/listen() for live updates.
+    virtual ::tl::expected<::rosa::hardware::direct::Reader<Odometry>, FailureType> observeOdometry() const = 0;
 };
 
 } // namespace rosa::hardware::direct
+
+namespace rosa::direct {
+template <>
+struct LayoutTraits<::rosa::hardware::direct::Odometry> {
+    static constexpr uint64_t id = 0x524f534100140004ULL;
+};
+} // namespace rosa::direct
+static_assert(std::is_trivially_copyable_v<::rosa::hardware::direct::Odometry>);

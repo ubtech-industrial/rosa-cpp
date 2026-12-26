@@ -1,12 +1,8 @@
 #include "rosa/behavior/SkillHosting.h"
 
 #include <rosa/behavior/detail/GatewaySkillAdapters.h>
-#include <rosa/behavior/detail/SkillExecutionGatewayFactory.h>
 #include <rosa/behavior/detail/SkillHostGatewayFactory.h>
 #include <rosa/behavior/detail/SkillHostRuntime.h>
-#include <rosa/behavior/detail/SkillRegistryGatewayFactory.h>
-#include <rosa/context/detail/ContextRuntime.h>
-#include <rosa/context/detail/ServiceRegistrationContext.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -25,19 +21,16 @@ namespace {
 }
 
 bool sameKey(const SkillRef& left, const SkillRef& right) {
-    return left.packageId == right.packageId && left.skillId == right.skillId &&
-           left.version.value_or(1) == right.version.value_or(1);
+    return left.packageId == right.packageId && left.skillId == right.skillId && left.version == right.version;
 }
 } // namespace
 
 struct SkillHosting::HostedSkills {
-    ::std::shared_ptr<detail::SkillRegistry> registry;
-    ::std::shared_ptr<detail::SkillExecutionGateway> gateway;
+    ::std::shared_ptr<detail::SkillHostGateway> gateway;
     ::std::shared_ptr<detail::GatewaySkillRegistrationClient> registration;
     ::std::shared_ptr<detail::GatewaySkillExecutionReporter> reporter;
     ::std::shared_ptr<detail::GatewayChildSkillClient> child;
     ::std::unique_ptr<SkillHostRuntime> runtime;
-    ::std::shared_ptr<::rosa::context::detail::ServiceRegistrationContext> publicationContext;
     ::std::vector<SkillRef> keys;
 };
 
@@ -51,9 +44,6 @@ SkillHosting::~SkillHosting() {
         owned = ::std::move(hosted_);
     }
     if (owned) {
-        if (owned->publicationContext) {
-            owned->publicationContext->unregisterService<detail::SkillHost>();
-        }
         try {
             static_cast<void>(owned->runtime->stop().get());
         } catch (...) {
@@ -96,9 +86,8 @@ void SkillHosting::registerSkills(::std::vector<detail::SharedSkillFactoryRegist
     }
     auto owned = ::std::make_unique<HostedSkills>();
     try {
-        owned->registry = context_->getSystemService<detail::SkillRegistry>();
-        owned->gateway = context_->getSystemService<detail::SkillExecutionGateway>();
-        owned->registration = ::std::make_shared<detail::GatewaySkillRegistrationClient>(*owned->registry);
+        owned->gateway = context_->getSystemService<detail::SkillHostGateway>();
+        owned->registration = ::std::make_shared<detail::GatewaySkillRegistrationClient>(*owned->gateway);
         owned->reporter = ::std::make_shared<detail::GatewaySkillExecutionReporter>(*owned->gateway);
         owned->child = ::std::make_shared<detail::GatewayChildSkillClient>(*owned->gateway);
         owned->runtime = ::std::make_unique<SkillHostRuntime>(packageId, owned->registration, owned->reporter,
@@ -107,16 +96,7 @@ void SkillHosting::registerSkills(::std::vector<detail::SharedSkillFactoryRegist
         if (!owned->runtime->registerSharedSkills(::std::move(registrations)))
             throw ::std::runtime_error("Skill factory registration failed");
         if (!owned->runtime->start().get())
-            throw ::std::runtime_error("SkillRegistry rejected the Host registration");
-        auto service = ::std::shared_ptr<detail::SkillHost>(owned->runtime->host(), [](auto*) {});
-        ::rosa::RegistrationOptions options;
-        options.attributes["behavior.package_id"] = packageId;
-        owned->publicationContext = ::std::make_shared<::rosa::context::detail::ServiceRegistrationContext>(
-            ::rosa::context::detail::runtimeOf(context_));
-        auto published =
-            owned->publicationContext->registerService<detail::SkillHost>(::std::move(options), ::std::move(service));
-        if (!published)
-            throw ::std::runtime_error("SkillHost service publication failed: " + published.error().message());
+            throw ::std::runtime_error("SkillHostGateway rejected the Host registration");
         owned->keys = ::std::move(keys);
         ::std::lock_guard<::std::mutex> lock(mutex_);
         hosted_ = ::std::move(owned);
@@ -159,10 +139,7 @@ void SkillHosting::unregisterSkills(const ::std::vector<SkillRef>& keys) {
     try {
         const auto stopped = owned->runtime->stop().get();
         if (!stopped)
-            throw ::std::runtime_error("SkillRegistry Host unregistration failed");
-        if (owned->publicationContext) {
-            owned->publicationContext->unregisterService<detail::SkillHost>();
-        }
+            throw ::std::runtime_error("SkillHostGateway Host unregistration failed");
         const auto unregistered = owned->runtime->unregisterSkills(keys);
         if (!unregistered)
             throw ::std::runtime_error("Skill unregistration failed");

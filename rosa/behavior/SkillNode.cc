@@ -53,7 +53,7 @@ rosa::behavior::SkillRef resolveLegacySkillRef(const rosa::behavior::SkillRef& s
     return skillRef;
 }
 
-tl::expected<tl::optional<std::uint32_t>, std::string> version(const BT::NodeConfig& config) {
+tl::expected<std::uint32_t, std::string> version(const BT::NodeConfig& config) {
     const auto value = [&config](const char* name) -> const std::string* {
         const auto port = config.input_ports.find(name);
         if (port != config.input_ports.end())
@@ -67,19 +67,19 @@ tl::expected<tl::optional<std::uint32_t>, std::string> version(const BT::NodeCon
         return tl::make_unexpected(std::string{"skillVersion conflicts with version"});
     const auto* selected = skillVersion ? skillVersion : legacyVersion;
     if (!selected)
-        return tl::optional<std::uint32_t>{std::uint32_t{1}};
+        return std::uint32_t{1};
     const auto& raw = *selected;
     if (raw.empty())
-        return tl::optional<std::uint32_t>{std::uint32_t{1}};
+        return std::uint32_t{1};
     if (!std::all_of(raw.begin(), raw.end(), [](unsigned char character) { return std::isdigit(character) != 0; })) {
         return tl::make_unexpected(std::string{"version must be an unsigned integer"});
     }
     try {
         std::size_t consumed = 0;
-        const auto value = std::stoull(raw, &consumed, 10);
-        if (consumed != raw.size() || value == 0 || value > std::numeric_limits<std::uint32_t>::max())
+        const auto parsed = std::stoull(raw, &consumed, 10);
+        if (consumed != raw.size() || parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
             return tl::make_unexpected(std::string{"version is out of range"});
-        return tl::optional<std::uint32_t>{static_cast<std::uint32_t>(value)};
+        return static_cast<std::uint32_t>(parsed);
     } catch (...) {
         return tl::make_unexpected(std::string{"version is out of range"});
     }
@@ -227,7 +227,8 @@ BT::NodeStatus SkillNode::onStart() {
             return BT::NodeStatus::FAILURE;
         lastError_ = tl::nullopt;
         childStarted_ = false;
-        childStatus_ = rosa::behavior::SkillState::kPending;
+        childStartDeferred_ = false;
+        childStatus_ = rosa::behavior::SkillExecutionState::kStarting;
         context_ = context;
     }
 
@@ -266,22 +267,44 @@ BT::NodeStatus SkillNode::onStart() {
             instruction.empty() ? tl::optional<JsonDocument>{tl::nullopt} : tl::optional<JsonDocument>{instruction};
     }
 
+    return startChildExecution();
+}
+
+BT::NodeStatus SkillNode::startChildExecution() {
+    SkillContext* context = nullptr;
+    tl::optional<JsonDocument> instruction;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (halting_ || !context_)
+            return BT::NodeStatus::FAILURE;
+        context = context_;
+        instruction = instruction_;
+    }
+
     const auto resolvedSkillRef = resolveLegacySkillRef(skillRef_);
     std::cerr << "[skill-node] starting " << resolvedSkillRef.packageId << '/' << resolvedSkillRef.skillId
-              << " instruction=" << (instruction.empty() ? std::string{"<none>"} : instruction) << '\n';
-    const auto child =
-        context
-            ->startChild(resolvedSkillRef, instruction.empty() ? tl::optional<JsonDocument>{tl::nullopt}
-                                                               : tl::optional<JsonDocument>{std::move(instruction)})
-            .get();
+              << " instruction=" << (instruction ? *instruction : std::string{"<none>"}) << '\n';
+    const auto child = context->startChild(resolvedSkillRef, std::move(instruction)).get();
     if (!child) {
+        // A composite parent can enter Pausing/Stopping while its BT worker is
+        // finishing the current tick. Do not turn the scheduler's start gate
+        // into a BT failure; keep this node pending until the parent resumes.
+        const auto invalidState = child.error().getIf<rosa::behavior::SkillExecutionError>();
+        if (invalidState && *invalidState == rosa::behavior::SkillExecutionError::kInvalidState) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!halting_) {
+                childStartDeferred_ = true;
+                return BT::NodeStatus::RUNNING;
+            }
+        }
         rosa::Subscription activeSubscription;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             activeSubscription = std::move(subscription_);
             context_ = nullptr;
+            instruction_ = tl::nullopt;
         }
-        activeSubscription.cancel();
+        activeSubscription.unsubscribe();
         setUpdateError("child Skill start was rejected");
         return BT::NodeStatus::FAILURE;
     }
@@ -292,31 +315,32 @@ BT::NodeStatus SkillNode::onStart() {
         if (halting_) {
             haltStartedChild = true;
         } else {
-            childExecutionId_ = child->id;
-            childStatus_ = rosa::behavior::SkillState::kRunning;
+            childExecutionId_ = child->executionId;
+            childStatus_ = rosa::behavior::SkillExecutionState::kRunning;
             childStarted_ = true;
+            childStartDeferred_ = false;
         }
     }
     if (haltStartedChild) {
-        static_cast<void>(context->stopChild(child->id).get());
+        static_cast<void>(context->stopChild(child->executionId, rosa::behavior::SkillStopMode::kImmediate).get());
         return BT::NodeStatus::FAILURE;
     }
 
-    auto statusView = context->observeChildStatus(child->id);
+    auto statusView = context->observeChildStatus(child->executionId);
     const auto receive = [this](const auto& snapshot) {
         if (snapshot.isCurrent())
             onChildUpdate(snapshot.current());
-        else if (snapshot.isStale() && isTerminal(snapshot.staleValue().last().state))
-            onChildUpdate(snapshot.staleValue().last());
+        else if (snapshot.isStale() && isTerminal(snapshot.stale().lastValue().state))
+            onChildUpdate(snapshot.stale().lastValue());
         else if (snapshot.isStale())
-            setUpdateError("child status is stale: " + snapshot.staleValue().issue.message());
+            setUpdateError("child status is stale: " + snapshot.stale().fault().message());
         else
-            setUpdateError("child status is unavailable: " + snapshot.unavailableValue().issue.message());
+            setUpdateError("child status is unavailable: " + snapshot.faulted().fault().message());
     };
     // Closed StateViews retain their final snapshot but do not replay it to new subscribers.
     if (const auto snapshot = statusView.snapshot())
         receive(*snapshot);
-    auto subscription = statusView.observe(receive, [this, statusView, receive] {
+    auto subscription = statusView.subscribe(receive, [this, statusView, receive] {
         if (const auto snapshot = statusView.snapshot())
             receive(*snapshot);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -327,14 +351,14 @@ BT::NodeStatus SkillNode::onStart() {
         std::lock_guard<std::mutex> lock(mutex_);
         subscription_ = std::move(subscription);
     }
-    rosa::behavior::SkillState state = rosa::behavior::SkillState::kRunning;
+    rosa::behavior::SkillExecutionState state = rosa::behavior::SkillExecutionState::kRunning;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         state = childStatus_;
     }
     if (!isTerminal(state) && updateHandler_) {
-        rosa::behavior::SkillStatus initial;
-        initial.executionId = child->id;
+        rosa::behavior::SkillExecutionStatus initial;
+        initial.executionId = child->executionId;
         initial.skillRef = resolvedSkillRef;
         initial.state = state;
         updateHandler_(*this, initial);
@@ -346,6 +370,18 @@ BT::NodeStatus SkillNode::onStart() {
 }
 
 BT::NodeStatus SkillNode::onRunning() {
+    bool startDeferred = false;
+    bool childStarted = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        startDeferred = childStartDeferred_;
+        childStarted = childStarted_;
+    }
+    if (startDeferred)
+        return BT::NodeStatus::RUNNING;
+    if (!childStarted)
+        return startChildExecution();
+
     const auto result = nodeStatus();
     if (result == BT::NodeStatus::FAILURE && lastError())
         onHalted();
@@ -364,7 +400,11 @@ void SkillNode::resumeIfPaused() {
     std::string id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!childStarted_ || childStatus_ != rosa::behavior::SkillState::kPaused)
+        if (childStartDeferred_) {
+            childStartDeferred_ = false;
+            return;
+        }
+        if (!childStarted_ || childStatus_ != rosa::behavior::SkillExecutionState::kPaused)
             return;
         context = context_;
         id = childExecutionId_;
@@ -382,11 +422,12 @@ void SkillNode::clearChild(const std::string& childExecutionId) {
         subscription = std::move(subscription_);
         context_ = nullptr;
         childExecutionId_.clear();
-        childStatus_ = rosa::behavior::SkillState::kPending;
+        childStatus_ = rosa::behavior::SkillExecutionState::kStarting;
         childStarted_ = false;
+        childStartDeferred_ = false;
         instruction_ = tl::nullopt;
     }
-    subscription.cancel();
+    subscription.unsubscribe();
 }
 
 void SkillNode::onHalted() {
@@ -402,7 +443,7 @@ void SkillNode::onHalted() {
     }
     if (shouldStop && context) {
         try {
-            static_cast<void>(context->stopChild(childExecutionId).get());
+            static_cast<void>(context->stopChild(childExecutionId, rosa::behavior::SkillStopMode::kImmediate).get());
         } catch (...) {
         }
     }
@@ -414,15 +455,16 @@ void SkillNode::onHalted() {
             subscription = std::move(subscription_);
         context_ = nullptr;
         childExecutionId_.clear();
-        childStatus_ = rosa::behavior::SkillState::kPending;
+        childStatus_ = rosa::behavior::SkillExecutionState::kStarting;
         childStarted_ = false;
+        childStartDeferred_ = false;
         instruction_ = tl::nullopt;
         halting_ = false;
     }
-    subscription.cancel();
+    subscription.unsubscribe();
 }
 
-void SkillNode::onChildUpdate(const rosa::behavior::SkillStatus& update) const {
+void SkillNode::onChildUpdate(const rosa::behavior::SkillExecutionStatus& update) const {
     UpdateHandler handler;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -446,9 +488,10 @@ BT::NodeStatus SkillNode::nodeStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!childStarted_ || lastError_)
         return BT::NodeStatus::FAILURE;
-    if (childStatus_ == rosa::behavior::SkillState::kSucceeded)
+    if (childStatus_ == rosa::behavior::SkillExecutionState::kSucceeded)
         return BT::NodeStatus::SUCCESS;
-    if (childStatus_ == rosa::behavior::SkillState::kFailed || childStatus_ == rosa::behavior::SkillState::kStopped)
+    if (childStatus_ == rosa::behavior::SkillExecutionState::kFailed ||
+        childStatus_ == rosa::behavior::SkillExecutionState::kStopped)
         return BT::NodeStatus::FAILURE;
     return BT::NodeStatus::RUNNING;
 }

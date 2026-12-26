@@ -38,18 +38,18 @@ RegistrarAdapter::~RegistrarAdapter() noexcept {
     return out;
 }
 
-::tl::expected<void, ::rosa::Failure<::rosa::service::RegisterServiceError>> RegistrarAdapter::registerService(
+::tl::expected<void, ::rosa::ErrorInfo<::rosa::service::RegisterServiceError>> RegistrarAdapter::registerService(
     ::rosa::service::ServiceKey key, ::rosa::service::ServiceDescriptor service) {
     ::std::lock_guard<::std::mutex> lock(mutex_);
     if (stopped_) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::RegisterServiceError>(
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::RegisterServiceError>(
             ::rosa::service::RegisterServiceError::kInvalidServiceKey, 0, "the registrar is stopped"));
     }
     auto session = ensureSession();
     if (!session) {
         // The public signature cannot carry a transport failure; the
         // method's own enum reports it with the original code and message.
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::RegisterServiceError>(
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::RegisterServiceError>(
             ::rosa::service::RegisterServiceError::kInvalidServiceKey, session.error().code(),
             session.error().message()));
     }
@@ -57,7 +57,7 @@ RegistrarAdapter::~RegistrarAdapter() noexcept {
     // key was last reported in, kStarting for a fresh key).
     const auto keyStringValue = keyString(key);
     if (pendingRemovals_.count(keyStringValue)) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::RegisterServiceError>(
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::RegisterServiceError>(
             ::rosa::service::RegisterServiceError::kInvalidServiceKey, 2001, "removal is not confirmed"));
     }
     auto state = ::rosa::service::ServiceState::kStarting;
@@ -66,31 +66,31 @@ RegistrarAdapter::~RegistrarAdapter() noexcept {
     }
     auto registered = registrationService_->registerService(*sessionId_, key, service).get();
     if (!registered) {
-        if (const auto transport = registered.error().template getIf<::rosa::TransportError>()) {
+        if (const auto transport = registered.error().template getIf<::rosa::remote::TransportError>()) {
             sessionClosing_ = true;
             (void)closeUncertainSessionLocked();
-            return ::tl::make_unexpected(::rosa::Failure<::rosa::service::RegisterServiceError>(
-                ::rosa::service::RegisterServiceError::kInvalidServiceKey, static_cast<int32_t>(transport->get()),
+            return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::RegisterServiceError>(
+                ::rosa::service::RegisterServiceError::kInvalidServiceKey, static_cast<int32_t>(*transport),
                 registered.error().message()));
         }
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::RegisterServiceError>(
-            registered.error().template getIf<::rosa::service::RegisterServiceError>()->get(),
-            registered.error().code(), registered.error().message()));
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::RegisterServiceError>(
+            *registered.error().template getIf<::rosa::service::RegisterServiceError>(), registered.error().code(),
+            registered.error().message()));
     }
     registrations_[keyStringValue] = Registration{::std::move(key), ::std::move(service), state};
     return {};
 }
 
-::tl::expected<void, ::rosa::Failure<::rosa::service::ServiceStateReportingError>> RegistrarAdapter::reportServiceState(
-    ::rosa::service::ServiceKey key, ::rosa::service::ServiceState state) {
+::tl::expected<void, ::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>>
+RegistrarAdapter::reportServiceState(::rosa::service::ServiceKey key, ::rosa::service::ServiceState state) {
     ::std::lock_guard<::std::mutex> lock(mutex_);
     if (stopped_) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::ServiceStateReportingError>(
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>(
             ::rosa::service::ServiceStateReportingError::kKServiceNotFound, 0, "the registrar is stopped"));
     }
     auto session = ensureSession();
     if (!session) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::ServiceStateReportingError>(
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>(
             ::rosa::service::ServiceStateReportingError::kKServiceNotFound, session.error().code(),
             session.error().message()));
     }
@@ -103,26 +103,26 @@ RegistrarAdapter::~RegistrarAdapter() noexcept {
     }
     auto reported = registrationService_->reportServiceState(*sessionId_, key, state).get();
     if (!reported) {
-        if (const auto transport = reported.error().template getIf<::rosa::TransportError>()) {
+        if (const auto transport = reported.error().template getIf<::rosa::remote::TransportError>()) {
             sessionClosing_ = true;
             (void)closeUncertainSessionLocked();
-            return ::tl::make_unexpected(::rosa::Failure<::rosa::service::ServiceStateReportingError>(
-                ::rosa::service::ServiceStateReportingError::kKServiceNotFound, static_cast<int32_t>(transport->get()),
+            return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>(
+                ::rosa::service::ServiceStateReportingError::kKServiceNotFound, static_cast<int32_t>(*transport),
                 reported.error().message()));
         }
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::service::ServiceStateReportingError>(
-            reported.error().template getIf<::rosa::service::ServiceStateReportingError>()->get(),
-            reported.error().code(), reported.error().message()));
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::service::ServiceStateReportingError>(
+            *reported.error().template getIf<::rosa::service::ServiceStateReportingError>(), reported.error().code(),
+            reported.error().message()));
     }
     return {};
 }
 
-::tl::expected<void, ::rosa::Failure<::rosa::TransportError>> RegistrarAdapter::unregisterService(
+::tl::expected<void, ::rosa::ErrorInfo<::rosa::remote::TransportError>> RegistrarAdapter::unregisterService(
     ::rosa::service::ServiceKey key) {
     ::std::lock_guard<::std::mutex> lock(mutex_);
     if (stopped_) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>(::rosa::TransportError::kUnavailable, 0,
-                                                                             "the registrar is stopped"));
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::remote::TransportError>(
+            ::rosa::remote::TransportError::kDisconnected, 0, "the registrar is stopped"));
     }
     const auto keyStringValue = keyString(key);
     registrations_.erase(keyStringValue);
@@ -177,10 +177,10 @@ void RegistrarAdapter::startHeartbeatLocked() {
     heartbeatWorker_ = ::std::thread([this] { heartbeatLoop(); });
 }
 
-::tl::expected<::std::string, ::rosa::Failure<::rosa::TransportError>> RegistrarAdapter::ensureSession() {
+::tl::expected<::std::string, ::rosa::ErrorInfo<::rosa::remote::TransportError>> RegistrarAdapter::ensureSession() {
     if (sessionClosing_ && !closeUncertainSessionLocked()) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>(::rosa::TransportError::kUnavailable, 0,
-                                                                             "session close is unconfirmed"));
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::remote::TransportError>(
+            ::rosa::remote::TransportError::kDisconnected, 0, "session close is unconfirmed"));
     }
     if (sessionId_) {
         return *sessionId_;
@@ -194,8 +194,8 @@ void RegistrarAdapter::startHeartbeatLocked() {
     heartbeatInterval_ = interval > ::std::chrono::milliseconds::zero() ? interval : kDefaultHeartbeatInterval;
     startHeartbeatLocked();
     if (!registrations_.empty() && !reRegisterAllLocked()) {
-        return ::tl::make_unexpected(::rosa::Failure<::rosa::TransportError>(::rosa::TransportError::kUnavailable, 0,
-                                                                             "failed to restore registrations"));
+        return ::tl::make_unexpected(::rosa::ErrorInfo<::rosa::remote::TransportError>(
+            ::rosa::remote::TransportError::kDisconnected, 0, "failed to restore registrations"));
     }
     return *sessionId_;
 }

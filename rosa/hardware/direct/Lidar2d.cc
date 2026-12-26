@@ -7,56 +7,46 @@
 namespace rosa::hardware::direct {
 
 bool LaserScan::valid() const noexcept {
-    const double fields[] = {angleMin, angleMax, angleIncrement, timeIncrement, scanTime, rangeMin, rangeMax};
-    for (double field : fields)
-        if (!std::isfinite(field))
-            return false;
-    return sensorId.valid() && !sensorId.empty() && frameId.valid() && !ranges_.empty() &&
-           (intensities_.empty() || intensities_.size() == ranges_.size()) && rangeMin <= rangeMax;
+    return lidarId.isValid() && !lidarId.empty() && frameId.isValid() && validUptime(sampledAt) &&
+           std::isfinite(startAngleRad) && std::isfinite(endAngleRad) && std::isfinite(angleIncrementRad) &&
+           scanDuration.count() >= 0 && std::isfinite(minRangeMeter) && std::isfinite(maxRangeMeter) &&
+           minRangeMeter >= 0.0 && minRangeMeter <= maxRangeMeter && !ranges_.empty() &&
+           (intensities_.empty() || intensities_.size() == ranges_.size());
 }
 
-Lidar2DSensor::Lidar2DSensor(std::shared_ptr<Lidar2DSensorService> service, std::string sensorId)
-    : service_(std::move(service)), sensorId_(std::move(sensorId)) {
+Lidar2D::Lidar2D(std::shared_ptr<Lidar2DService> service, std::string lidarId)
+    : service_(std::move(service)), lidarId_(std::move(lidarId)) {
     Expects(service_ != nullptr);
 }
 
-Lidar2DSensor::~Lidar2DSensor() = default;
+Lidar2D::~Lidar2D() = default;
 
-const std::string& Lidar2DSensor::sensorId() const noexcept {
-    return sensorId_;
+const std::string& Lidar2D::lidarId() const noexcept {
+    return lidarId_;
 }
 
-::tl::expected<::rosa::direct::Reader<LaserScan>, Lidar2DSensor::FailureType> Lidar2DSensor::scans() {
-    return service_->subscribeScans(sensorId_);
+::tl::expected<::rosa::hardware::direct::Reader<LaserScan>, Lidar2D::OpFailureType> Lidar2D::scans() const {
+    return service_->observeScans(lidarId_);
 }
 
-::tl::expected<Lidar2DDeviceInfo, Lidar2DSensor::FailureType> Lidar2DSensor::getDeviceInfo() {
-    auto info = service_->getDeviceInfo(sensorId_);
-    if (!info)
-        return ::tl::make_unexpected(info.error());
+::tl::expected<Lidar2DStatusView, Lidar2D::OpFailureType> Lidar2D::status() const {
+    return service_->observeStatus(lidarId_);
+}
+
+::tl::expected<Lidar2DDescriptor, Lidar2D::OpFailureType> Lidar2D::queryDescriptor() const {
+    auto info = service_->queryDescriptor(lidarId_);
+    if (!info) {
+        auto reason = info.error().getIf<::rosa::remote::TransportError>();
+        return ::tl::make_unexpected(OpFailureType(reason ? *reason : ::rosa::remote::TransportError::kUnknown,
+                                                   info.error().code(), info.error().message()));
+    }
     if (!*info)
-        return ::tl::make_unexpected(FailureType(TransportError::kNotFound, 0, "lidar not found: " + sensorId_));
+        return ::tl::make_unexpected(OpFailureType(Lidar2DError::kLidar2DNotFound));
     return std::move(**info);
 }
 
-ScanControlResult Lidar2DSensor::startScanning() {
-    return service_->startScanning(sensorId_);
-}
-
-::tl::expected<void, Lidar2DSensor::FailureType> Lidar2DSensor::stopScanning() {
-    return service_->stopScanning(sensorId_);
-}
-
-ScanFrequencyResult Lidar2DSensor::setScanFrequency(double frequencyHz) {
-    return service_->setScanFrequency(sensorId_, frequencyHz);
-}
-
-::tl::expected<::rosa::direct::Lease<LaserScan>, Lidar2DSensor::FailureType> Lidar2DSensor::getLatestScan() {
-    return service_->getLatestScan(sensorId_);
-}
-
-::tl::expected<Lidar2DStatusView, Lidar2DSensor::FailureType> Lidar2DSensor::observeStatus() {
-    return service_->observeStatus(sensorId_);
+Lidar2DResult Lidar2D::setScanFrequency(double frequencyHz) {
+    return service_->setScanFrequency(lidarId_, frequencyHz);
 }
 
 } // namespace rosa::hardware::direct

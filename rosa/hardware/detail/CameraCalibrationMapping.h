@@ -1,52 +1,88 @@
 #pragma once
 
+#include <utility>
+
 #include "rosa/hardware/Camera.h"
 #include "rosa/hardware/direct/Camera.h"
 
 namespace rosa::hardware::detail {
 
-// 跨板 RPC 契约（rosa/hardware/Camera.h）与板内直连契约
-// （rosa/hardware/direct/Camera.h）的标定结构同名同形但各自定义，字段搬运
-// 只能逐个写。此前这段搬运被抄在每个适配层里（harness 侧与两块板的适配层各有
-// 两份），结果 ROI 的 width/height 被写反：结构体初始化列表按声明顺序赋值，
-// 而所有副本都把 height 放在 width 的位置。集中到一处后只有一份事实，并且能被
-// 宿主机单测闭环验证。
+inline ::rosa::spatial::Transform3 toDomain(const ::rosa::spatial::direct::Transform3& t) {
+    ::rosa::spatial::Transform3 mapped;
+    mapped.translation.x = t.translation.x;
+    mapped.translation.y = t.translation.y;
+    mapped.translation.z = t.translation.z;
+    mapped.rotation.x = t.rotation.x;
+    mapped.rotation.y = t.rotation.y;
+    mapped.rotation.z = t.rotation.z;
+    mapped.rotation.w = t.rotation.w;
+    return mapped;
+}
+
+inline ::rosa::spatial::direct::Transform3 toDirect(const ::rosa::spatial::Transform3& t) {
+    ::rosa::spatial::direct::Transform3 mapped;
+    mapped.translation.x = t.translation.x;
+    mapped.translation.y = t.translation.y;
+    mapped.translation.z = t.translation.z;
+    mapped.rotation.x = t.rotation.x;
+    mapped.rotation.y = t.rotation.y;
+    mapped.rotation.z = t.rotation.z;
+    mapped.rotation.w = t.rotation.w;
+    return mapped;
+}
+
 inline ::rosa::hardware::CameraCalibration toDomain(const ::rosa::hardware::direct::CameraCalibration& calibration) {
     ::rosa::hardware::CameraCalibration mapped;
-    mapped.streamId = calibration.streamId;
-    mapped.frameId = calibration.frameId;
-    mapped.timestamp = calibration.timestamp;
-    mapped.height = calibration.height;
-    mapped.width = calibration.width;
-    mapped.distortionModel = calibration.distortionModel;
-    mapped.d = calibration.d;
-    mapped.k = calibration.k;
-    mapped.r = calibration.r;
-    mapped.p = calibration.p;
-    mapped.binningX = calibration.binningX;
-    mapped.binningY = calibration.binningY;
-    // RegionOfInterest 的声明顺序是 xOffset, yOffset, height, width, doRectify。
-    mapped.roi = {calibration.roi.xOffset, calibration.roi.yOffset, calibration.roi.height, calibration.roi.width,
-                  calibration.roi.doRectify};
+    mapped.revision = calibration.revision;
+    mapped.calibratedAt = ::rosa::Timestamp(calibration.calibratedAt.time_since_epoch().count());
+    mapped.streamIntrinsics.reserve(calibration.streamIntrinsics.size());
+    for (const auto& si : calibration.streamIntrinsics) {
+        ::rosa::hardware::StreamIntrinsics entry;
+        entry.streamId = si.streamId;
+        entry.opticalFrameId = si.opticalFrameId;
+        entry.intrinsics.widthPx = si.intrinsics.widthPx;
+        entry.intrinsics.heightPx = si.intrinsics.heightPx;
+        entry.intrinsics.distortionModel = si.intrinsics.distortionModel;
+        entry.intrinsics.distortionCoeffs = si.intrinsics.distortionCoeffs;
+        entry.intrinsics.intrinsicMatrixK = si.intrinsics.intrinsicMatrixK;
+        mapped.streamIntrinsics.push_back(::std::move(entry));
+    }
+    mapped.interStreamExtrinsics.reserve(calibration.interStreamExtrinsics.size());
+    for (const auto& ex : calibration.interStreamExtrinsics) {
+        ::rosa::spatial::FramedTransform3 entry;
+        entry.parentFrameId = ex.parentFrameId;
+        entry.childFrameId = ex.childFrameId;
+        entry.transform = toDomain(ex.transform);
+        mapped.interStreamExtrinsics.push_back(::std::move(entry));
+    }
     return mapped;
 }
 
 inline ::rosa::hardware::direct::CameraCalibration toDirect(const ::rosa::hardware::CameraCalibration& calibration) {
     ::rosa::hardware::direct::CameraCalibration mapped;
-    mapped.streamId = calibration.streamId;
-    mapped.frameId = calibration.frameId;
-    mapped.timestamp = calibration.timestamp;
-    mapped.height = calibration.height;
-    mapped.width = calibration.width;
-    mapped.distortionModel = calibration.distortionModel;
-    mapped.d = calibration.d;
-    mapped.k = calibration.k;
-    mapped.r = calibration.r;
-    mapped.p = calibration.p;
-    mapped.binningX = calibration.binningX;
-    mapped.binningY = calibration.binningY;
-    mapped.roi = {calibration.roi.xOffset, calibration.roi.yOffset, calibration.roi.height, calibration.roi.width,
-                  calibration.roi.doRectify};
+    mapped.revision = calibration.revision;
+    mapped.calibratedAt =
+        ::rosa::hardware::direct::WallTimestamp(::std::chrono::nanoseconds(calibration.calibratedAt.ticks()));
+    mapped.streamIntrinsics.reserve(calibration.streamIntrinsics.size());
+    for (const auto& si : calibration.streamIntrinsics) {
+        ::rosa::hardware::direct::StreamIntrinsics entry;
+        entry.streamId = si.streamId;
+        entry.opticalFrameId = si.opticalFrameId;
+        entry.intrinsics.widthPx = si.intrinsics.widthPx;
+        entry.intrinsics.heightPx = si.intrinsics.heightPx;
+        entry.intrinsics.distortionModel = si.intrinsics.distortionModel;
+        entry.intrinsics.distortionCoeffs = si.intrinsics.distortionCoeffs;
+        entry.intrinsics.intrinsicMatrixK = si.intrinsics.intrinsicMatrixK;
+        mapped.streamIntrinsics.push_back(::std::move(entry));
+    }
+    mapped.interStreamExtrinsics.reserve(calibration.interStreamExtrinsics.size());
+    for (const auto& ex : calibration.interStreamExtrinsics) {
+        ::rosa::hardware::direct::FramedTransform3 entry;
+        entry.parentFrameId = ex.parentFrameId;
+        entry.childFrameId = ex.childFrameId;
+        entry.transform = toDirect(ex.transform);
+        mapped.interStreamExtrinsics.push_back(::std::move(entry));
+    }
     return mapped;
 }
 
